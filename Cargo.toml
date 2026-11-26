@@ -1,0 +1,10 @@
+[package]
+name = "alljoyn"
+version = "0.1.0"
+edition = "2021"
+description = "An incremental Rust implementation of the AllJoyn protocol"
+license = "Apache-2.0"
+
+[dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
