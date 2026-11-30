@@ -102,6 +102,9 @@ committées, afin que l'utilisateur puisse demander le commit s'il le souhaite.
 - Les macros ne prennent pas encore en charge les signaux ciblés sur une
   session ni le dispatch concurrent/mutable ; voir leur guide pour les autres
   contraintes.
-- La console vérifie les services séquentiellement avec `Peer.Ping` lorsqu'elle
-  ne peut pas résoudre leur nom annoncé. Les vérifications sont bornées, mais
-  `list` peut être retardée par plusieurs délais successifs.
+- La console vérifie les services séquentiellement avec `org.alljoyn.Bus.Ping`
+  lorsqu'elle ne peut pas résoudre leur nom annoncé. Les réponses
+  `UNKNOWN_NAME` et `UNREACHABLE` sont reconfirmées avant suppression, car un
+  routeur peut les renvoyer transitoirement pendant la mise à jour de sa table
+  de noms. `list` peut donc être retardée de quelques secondes par service
+  incertain.

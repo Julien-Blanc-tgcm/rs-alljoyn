@@ -17,6 +17,12 @@ Les annonces About étant sessionless, une annonce ancienne peut aussi être
 rejouée ; `inspect` tente la jonction et affiche l'erreur si le service n'est
 plus joignable. Les noms annoncés dont le propriétaire est résolvable sont
 affichés en complément, mais ne sont pas requis pour joindre le sender About.
+Pour retirer les services disparus, la console interroge le routeur avec
+`org.alljoyn.Bus.Ping` sur le nom unique du service. Les réponses
+`UNKNOWN_NAME` et `UNREACHABLE` sont reconfirmées après un court délai, car
+elles peuvent être transitoires pendant la mise à jour de la table de noms ;
+une réponse positive conserve le service dans la liste. Cette vérification
+peut retarder `list` de quelques secondes par service incertain.
 La console active le keepalive du `BusAttachment` avec un `Peer.Ping` immédiat,
 puis toutes les 10 secondes. Le keepalive est désactivé par défaut ; les autres
 clients peuvent l'activer avec `bus.enable_keepalive(Duration::from_secs(10))`.

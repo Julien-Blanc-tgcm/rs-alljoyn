@@ -7,8 +7,7 @@ use std::{
 
 use alljoyn::{
     parse_signature, AboutAnnouncement, BusAttachment, BusError, DiscoveryEvent,
-    FindAdvertisedNameReply, HeaderField, Message, MessageType, RemoteError, RemoteErrorKind,
-    SignatureType, StandardErrorKind, Value,
+    FindAdvertisedNameReply, HeaderField, Message, MessageType, SignatureType, Value,
 };
 use alljoyn_introspection::{parse as parse_introspection, ArgumentDirection, Method, Node};
 use serde_json::{json, Map, Number, Value as JsonValue};
@@ -17,6 +16,12 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 const SERVICE_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 const SIGNAL_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVICE_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+const ALLJOYN_PING_TIMEOUT_MS: u32 = 1000;
+const ALLJOYN_PING_REPLY_SUCCESS: u32 = 1;
+const ALLJOYN_PING_REPLY_UNKNOWN_NAME: u32 = 4;
+const ALLJOYN_PING_REPLY_UNREACHABLE: u32 = 6;
+const ALLJOYN_PING_CONFIRM_ATTEMPTS: usize = 3;
+const ALLJOYN_PING_CONFIRM_DELAY: Duration = Duration::from_secs(1);
 
 struct Service {
     announcement: AboutAnnouncement,
@@ -845,30 +850,36 @@ async fn handle_lost_advertisement(
     }
 
     // When a service lives on another routing node, the local router may not
-    // know the owner of its advertised name. In that case, fall back to
-    // checking whether any known service is still reachable.
+    // know the owner of its advertised name. In that case, fall back to the
+    // router's AllJoyn Ping to check whether known services are still present.
     if was_unresolved {
         remove_unreachable_services(bus, services, name_owners, owner_names).await;
     }
 }
 
-fn remote_error_means_missing_service(error: &RemoteError) -> bool {
-    match error.kind {
-        RemoteErrorKind::Standard(
-            StandardErrorKind::NameHasNoOwner | StandardErrorKind::ServiceUnknown,
-        ) => true,
-        // The router uses org.alljoyn.Bus.Blocked for method calls that cannot
-        // be routed. Only the "destination does not exist" variant means the
-        // service is gone; other Blocked errors may be policy decisions.
-        RemoteErrorKind::AllJoyn(_) => {
-            error.error_name == "org.alljoyn.Bus.Blocked"
-                && error
-                    .message
-                    .as_deref()
-                    .is_some_and(|message| message.contains("destination does not exist"))
-        }
-        _ => false,
-    }
+// Ask the router's org.alljoyn.Bus.Ping implementation whether a name is
+// present and responding. Unlike a peer Ping, this works for services hosted
+// by another routing node without first joining their session.
+async fn alljoyn_ping(bus: &BusAttachment, name: &str) -> Result<u32, BusError> {
+    let values = bus
+        .proxy_object("org.alljoyn.Bus", "/org/alljoyn/Bus")
+        .call_method_with_timeout(
+            "org.alljoyn.Bus",
+            "Ping",
+            "su",
+            &[
+                Value::String(name.to_owned()),
+                Value::UInt32(ALLJOYN_PING_TIMEOUT_MS),
+            ],
+            SERVICE_CHECK_TIMEOUT + Duration::from_millis(u64::from(ALLJOYN_PING_TIMEOUT_MS)),
+        )
+        .await?;
+    let [Value::UInt32(reply)] = values.as_slice() else {
+        return Err(BusError::InvalidRouterReply(
+            "org.alljoyn.Bus.Ping returned an unexpected reply",
+        ));
+    };
+    Ok(*reply)
 }
 
 async fn service_is_active(bus: &BusAttachment, service: &Service) -> Result<bool, BusError> {
@@ -885,26 +896,31 @@ async fn service_is_active(bus: &BusAttachment, service: &Service) -> Result<boo
         return Ok(false);
     }
 
-    let proxy = bus.proxy_object(&service.announcement.sender, "/");
-    let ping = proxy.call_method_with_timeout(
-        "org.freedesktop.DBus.Peer",
-        "Ping",
-        "",
-        &[],
-        SERVICE_CHECK_TIMEOUT,
-    );
-    match ping.await {
-        Ok(values) if values.is_empty() => Ok(true),
-        Ok(_) => Err(BusError::InvalidRouterReply(
-            "Peer.Ping returned an unexpected reply",
-        )),
-        Err(BusError::RemoteError(error)) if remote_error_means_missing_service(&error) => {
-            Ok(false)
+    match alljoyn_ping(bus, &service.announcement.sender).await {
+        Ok(ALLJOYN_PING_REPLY_SUCCESS) => Ok(true),
+        // The router's name map can briefly report a newly discovered service
+        // as unknown or unreachable. Confirm before removing it.
+        Ok(ALLJOYN_PING_REPLY_UNKNOWN_NAME | ALLJOYN_PING_REPLY_UNREACHABLE) => {
+            Ok(!confirm_service_missing(bus, &service.announcement.sender).await?)
         }
-        Err(BusError::Timeout) => Ok(false),
-        Err(BusError::RemoteError(_)) => Ok(true),
+        // Other replies are inconclusive: a remote service may still be present
+        // but temporarily unable to answer.
+        Ok(_) | Err(BusError::RemoteError(_) | BusError::Timeout) => Ok(true),
         Err(error) => Err(error),
     }
+}
+
+async fn confirm_service_missing(bus: &BusAttachment, name: &str) -> Result<bool, BusError> {
+    for _ in 0..ALLJOYN_PING_CONFIRM_ATTEMPTS {
+        tokio::time::sleep(ALLJOYN_PING_CONFIRM_DELAY).await;
+        match alljoyn_ping(bus, name).await {
+            Ok(ALLJOYN_PING_REPLY_SUCCESS) => return Ok(false),
+            Ok(ALLJOYN_PING_REPLY_UNKNOWN_NAME | ALLJOYN_PING_REPLY_UNREACHABLE) => {}
+            Ok(_) | Err(BusError::RemoteError(_) | BusError::Timeout) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
 async fn get_name_owner(bus: &BusAttachment, name: &str) -> Result<String, BusError> {
@@ -1450,25 +1466,20 @@ mod tests {
         }
     }
 
-    fn error_reply_for(request: &Message, error_name: &str, description: &str) -> Message {
-        Message {
-            endian: alljoyn::Endian::Little,
-            message_type: MessageType::Error,
-            flags: 0,
-            version: 1,
-            serial: request.serial + 100,
-            fields: vec![
-                HeaderField::ReplySerial(request.serial),
-                HeaderField::ErrorName(error_name.to_owned()),
-                HeaderField::Signature("s".to_owned()),
-            ],
-            body: alljoyn::encode_body(
-                alljoyn::Endian::Little,
-                "s",
-                &[Value::String(description.to_owned())],
-            )
-            .unwrap(),
-        }
+    fn ping_reply_for(request: &Message, reply: u32) -> Message {
+        assert_eq!(
+            request.field(2),
+            Some(&HeaderField::Interface("org.alljoyn.Bus".to_owned()))
+        );
+        assert_eq!(
+            request.field(3),
+            Some(&HeaderField::Member("Ping".to_owned()))
+        );
+        assert_eq!(
+            request.field(6),
+            Some(&HeaderField::Destination("org.alljoyn.Bus".to_owned()))
+        );
+        method_return_for(request, "u", &[Value::UInt32(reply)])
     }
 
     #[test]
@@ -1542,14 +1553,9 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let ping = alljoyn::read_message(&mut server).await.unwrap();
-            assert_eq!(
-                ping.field(2),
-                Some(&HeaderField::Interface(
-                    "org.freedesktop.DBus.Peer".to_owned()
-                ))
-            );
+            let ping_reply = ping_reply_for(&ping, ALLJOYN_PING_REPLY_SUCCESS);
             server
-                .write_all(&method_return_for(&ping, "", &[]).encode().unwrap())
+                .write_all(&ping_reply.encode().unwrap())
                 .await
                 .unwrap();
 
@@ -1654,30 +1660,6 @@ mod tests {
     }
 
     #[test]
-    fn treats_unroutable_blocked_errors_as_missing_services() {
-        let missing = RemoteError {
-            error_name: "org.alljoyn.Bus.Blocked".to_owned(),
-            message: Some(
-                "Remote method call blocked -- destination does not exist.  Destination = :remote.1"
-                    .to_owned(),
-            ),
-            body_decode_error: None,
-            kind: RemoteErrorKind::AllJoyn(alljoyn::AllJoynErrorKind::BusStatus),
-        };
-        let policy = RemoteError {
-            error_name: "org.alljoyn.Bus.Blocked".to_owned(),
-            message: Some(
-                "Remote method call blocked -- policy rule denies message delivery.".to_owned(),
-            ),
-            body_decode_error: None,
-            kind: RemoteErrorKind::AllJoyn(alljoyn::AllJoynErrorKind::BusStatus),
-        };
-
-        assert!(remote_error_means_missing_service(&missing));
-        assert!(!remote_error_means_missing_service(&policy));
-    }
-
-    #[test]
     fn removes_a_service_only_after_its_last_advertised_name_is_lost() {
         let sender = ":device.1";
         let first = "org.example.First";
@@ -1711,44 +1693,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detects_disappeared_services_with_peer_ping() {
+    async fn detects_disappeared_services_with_alljoyn_ping() {
         let (client, mut server) = tokio::io::duplex(4096);
         let bus = BusAttachment::new();
         bus.connect_stream(client).await.unwrap();
 
         let server_task = tokio::spawn(async move {
-            let request = alljoyn::read_message(&mut server).await.unwrap();
-            assert_eq!(
-                request.field(2),
-                Some(&alljoyn::HeaderField::Interface(
-                    "org.freedesktop.DBus.Peer".to_owned()
-                ))
-            );
-            assert_eq!(
-                request.field(3),
-                Some(&alljoyn::HeaderField::Member("Ping".to_owned()))
-            );
-            let reply = alljoyn::Message {
-                endian: alljoyn::Endian::Little,
-                message_type: alljoyn::MessageType::Error,
-                flags: 0,
-                version: 1,
-                serial: request.serial + 1,
-                fields: vec![
-                    alljoyn::HeaderField::ErrorName(
-                        "org.freedesktop.DBus.Error.NameHasNoOwner".to_owned(),
-                    ),
-                    alljoyn::HeaderField::ReplySerial(request.serial),
-                    alljoyn::HeaderField::Signature("s".to_owned()),
-                ],
-                body: alljoyn::encode_body(
-                    alljoyn::Endian::Little,
-                    "s",
-                    &[Value::String("name no longer exists".to_owned())],
-                )
-                .unwrap(),
-            };
-            server.write_all(&reply.encode().unwrap()).await.unwrap();
+            for _ in 0..=ALLJOYN_PING_CONFIRM_ATTEMPTS {
+                let request = alljoyn::read_message(&mut server).await.unwrap();
+                let reply = ping_reply_for(&request, ALLJOYN_PING_REPLY_UNREACHABLE);
+                server.write_all(&reply.encode().unwrap()).await.unwrap();
+            }
         });
 
         let mut services = vec![service(":gone.1", &[])];
@@ -1765,52 +1720,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detects_remote_services_that_return_alljoyn_blocked() {
+    async fn keeps_services_when_alljoyn_ping_recovers() {
         let (client, mut server) = tokio::io::duplex(4096);
         let bus = BusAttachment::new();
         bus.connect_stream(client).await.unwrap();
 
         let server_task = tokio::spawn(async move {
-            let request = alljoyn::read_message(&mut server).await.unwrap();
-            assert_eq!(
-                request.field(6),
-                Some(&alljoyn::HeaderField::Destination(":gone.1".to_owned()))
-            );
-            let reply = error_reply_for(
-                &request,
-                "org.alljoyn.Bus.Blocked",
-                "Remote method call blocked -- destination does not exist.  Destination = :gone.1",
-            );
-            server.write_all(&reply.encode().unwrap()).await.unwrap();
-        });
+            let first = alljoyn::read_message(&mut server).await.unwrap();
+            let first_reply = ping_reply_for(&first, ALLJOYN_PING_REPLY_UNREACHABLE);
+            server
+                .write_all(&first_reply.encode().unwrap())
+                .await
+                .unwrap();
 
-        let mut services = vec![service(":gone.1", &[])];
-        list_services(
-            &bus,
-            &mut services,
-            &mut HashMap::new(),
-            &mut HashMap::new(),
-        )
-        .await;
-        assert!(services.is_empty());
-        server_task.await.unwrap();
-        bus.disconnect().await;
-    }
-
-    #[tokio::test]
-    async fn keeps_remote_services_blocked_by_policy() {
-        let (client, mut server) = tokio::io::duplex(4096);
-        let bus = BusAttachment::new();
-        bus.connect_stream(client).await.unwrap();
-
-        let server_task = tokio::spawn(async move {
-            let request = alljoyn::read_message(&mut server).await.unwrap();
-            let reply = error_reply_for(
-                &request,
-                "org.alljoyn.Bus.Blocked",
-                "Remote method call blocked -- policy rule denies message delivery.  Destination = :remote.1",
-            );
-            server.write_all(&reply.encode().unwrap()).await.unwrap();
+            let second = alljoyn::read_message(&mut server).await.unwrap();
+            let second_reply = ping_reply_for(&second, ALLJOYN_PING_REPLY_SUCCESS);
+            server
+                .write_all(&second_reply.encode().unwrap())
+                .await
+                .unwrap();
         });
 
         let mut services = vec![service(":remote.1", &[])];
@@ -1834,13 +1762,11 @@ mod tests {
         bus.connect_stream(client).await.unwrap();
 
         let server_task = tokio::spawn(async move {
-            let request = alljoyn::read_message(&mut server).await.unwrap();
-            let reply = error_reply_for(
-                &request,
-                "org.alljoyn.Bus.Blocked",
-                "Remote method call blocked -- destination does not exist.  Destination = :remote.1",
-            );
-            server.write_all(&reply.encode().unwrap()).await.unwrap();
+            for _ in 0..=ALLJOYN_PING_CONFIRM_ATTEMPTS {
+                let request = alljoyn::read_message(&mut server).await.unwrap();
+                let reply = ping_reply_for(&request, ALLJOYN_PING_REPLY_UNREACHABLE);
+                server.write_all(&reply.encode().unwrap()).await.unwrap();
+            }
         });
 
         let mut services = vec![service(":remote.1", &[])];
@@ -1859,6 +1785,39 @@ mod tests {
         )
         .await;
         assert!(services.is_empty());
+        assert!(unresolved_advertisements.is_empty());
+        server_task.await.unwrap();
+        bus.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn lost_unresolved_advertisement_keeps_reachable_service() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let bus = BusAttachment::new();
+        bus.connect_stream(client).await.unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let request = alljoyn::read_message(&mut server).await.unwrap();
+            let reply = ping_reply_for(&request, ALLJOYN_PING_REPLY_SUCCESS);
+            server.write_all(&reply.encode().unwrap()).await.unwrap();
+        });
+
+        let mut services = vec![service(":remote.1", &[])];
+        let mut name_owners = HashMap::new();
+        let mut owner_names = HashMap::new();
+        let mut unresolved_advertisements = HashSet::from(["org.example.Remote".to_owned()]);
+        let mut monitors = Vec::new();
+        handle_lost_advertisement(
+            &bus,
+            "org.example.Remote",
+            &mut name_owners,
+            &mut owner_names,
+            &mut services,
+            &mut unresolved_advertisements,
+            &mut monitors,
+        )
+        .await;
+        assert_eq!(services.len(), 1);
         assert!(unresolved_advertisements.is_empty());
         server_task.await.unwrap();
         bus.disconnect().await;
