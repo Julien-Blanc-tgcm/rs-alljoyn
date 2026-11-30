@@ -7,7 +7,7 @@ license = "BSL-1.0"
 
 [dependencies]
 alljoyn-wire = { path = "../alljoyn-wire" }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

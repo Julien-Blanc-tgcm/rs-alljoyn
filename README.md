@@ -8,7 +8,11 @@ Le projet repose sur [Tokio](https://tokio.rs) et vise en priorité l'interopér
 
 - **Framing des messages** : en-têtes, signatures et valeurs wire (`src/parser.rs`, `src/message.rs`, `src/body.rs`, `src/encoder.rs`), avec un unique chemin d'encodage (`SignatureType`, `Value`, `encode_body`).
 - **Client asynchrone** (`src/bus.rs`) : connexion TCP, appels de méthodes (avec timeouts optionnels via `*_with_timeout`), découverte de noms annoncés, annonces About (y compris sessionless rejouées), sessions, signaux, proxy d'objets et gestion des erreurs distantes classifiées.
-- **Routeur MVP** (`src/router.rs`) : un routeur local minimal, notamment utilisé pour les tests.
+- **Routeur AllJoyn** (`alljoyn-router`) : routeur TCP en développement
+  incrémental (librairie + daemon), avec noms well-known, découverte,
+  match rules, cache/rejeu des signaux sessionless et sessions hébergées
+  (bind/join/leave avec acceptation de l'hôte) ; voir
+  [`docs/router.md`](docs/router.md).
 - **Services** (`src/service.rs`, `src/service_value.rs`) : enregistrement de services, introspection et conversions entre valeurs Rust et AllJoyn (structs, dictionnaires, variants).
 - **Macros déclaratives** :
   - `alljoyn-macros` : déclarer des services (`#[alljoyn_service]`, `#[alljoyn_service_impl]`) avec méthodes et signaux.
@@ -19,13 +23,24 @@ Le projet repose sur [Tokio](https://tokio.rs) et vise en priorité l'interopér
 
 ```
 .
-├── src/                    # client, routeur, encodage, services
+├── src/                    # client, encodage réexporté, services
+├── alljoyn-wire/           # primitives wire partagées (messages, encodage, auth)
+├── alljoyn-router/         # routeur AllJoyn (librairie + daemon), réexporté par `alljoyn`
 ├── alljoyn-macros/         # macros de service (réexportées par `alljoyn`)
 ├── alljoyn-client-macros/  # macros de client typé (réexportées par `alljoyn`)
 ├── alljoyn-introspection/  # modèle typé + parseur XML d'introspection
 ├── examples/               # console, découverte, services bas niveau et déclaratifs
 ├── docs/                   # guides détaillés (en français)
 └── tests/                  # tests unitaires et tests d'intégration opt-in
+```
+
+### Lancer le routeur du dépôt
+
+Un daemon de routeur est fourni avec le crate `alljoyn-router` ; les exemples
+et la console se connectent dessus :
+
+```sh
+cargo run -p alljoyn-router -- 127.0.0.1:9955
 ```
 
 ## Démarrage
@@ -93,11 +108,15 @@ cargo run --example discover_services -- 127.0.0.1:9955
 cargo run --example expose_service -- 127.0.0.1:9955
 cargo run --example macro_client -- 127.0.0.1:9955
 cargo run --example macro_service -- 127.0.0.1:9955
+cargo run --example standalone_console
 ```
 
 - `alljoyn_console` : console interactive qui découvre les services publiant
   `About.Announce`, rejoint leur session, lit leurs interfaces par introspection
   et permet d'appeler leurs méthodes.
+- `standalone_console` : la même console, avec le routeur `alljoyn-router`
+  embarqué dans le même processus (aucun daemon externe requis ; un argument
+  facultatif choisit l'adresse d'écoute du routeur embarqué).
 - `discover_and_introspect` : découverte de services et introspection typée.
 - `expose_service` : service bas niveau (port de session, nom de bus, annonce
   About, distribution manuelle des appels).
@@ -109,6 +128,7 @@ Les guides détaillés (en français) sont dans [`docs/`](docs/) :
 
 | Guide | Contenu |
 | --- | --- |
+| [`router.md`](docs/router.md) | Le routeur AllJoyn (`alljoyn-router`) |
 | [`console-client.md`](docs/console-client.md) | Console interactive AllJoyn |
 | [`remote-method-calls.md`](docs/remote-method-calls.md) | Découverte, sessions et appels de méthodes distantes |
 | [`introspection.md`](docs/introspection.md) | Données d'introspection typées |
@@ -136,7 +156,12 @@ cargo test --test router_live -- --ignored
 
 Implémentation incrémentale, en cours de développement :
 
-- L'authentification TCP implémente actuellement le mécanisme `ANONYMOUS`.
+- L'authentification TCP implémente actuellement le mécanisme `ANONYMOUS` (côté
+  client comme côté routeur).
+- Le routeur couvre les noms well-known, la découverte, les match rules, le
+  rejeu sessionless, les sessions hébergées et le ping de présence
+  (`org.alljoyn.Bus.Ping`) ; le relais bus-à-bus reste à implémenter
+  (voir [`docs/router.md`](docs/router.md)).
 - `ProxyObject::introspect` renvoie le XML brut ; utiliser `alljoyn-introspection`
   pour l'obtenir en données typées.
 - Les macros de service ne prennent pas encore en charge les signaux ciblés sur

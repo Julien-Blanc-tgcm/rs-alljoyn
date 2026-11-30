@@ -1,3 +1,7 @@
+//! Interactive AllJoyn console application shared by the examples:
+//! the same command loop drives a client connected to an external router
+//! daemon or to a router embedded in the same process.
+
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
@@ -23,7 +27,7 @@ const ALLJOYN_PING_REPLY_UNREACHABLE: u32 = 6;
 const ALLJOYN_PING_CONFIRM_ATTEMPTS: usize = 3;
 const ALLJOYN_PING_CONFIRM_DELAY: Duration = Duration::from_secs(1);
 
-struct Service {
+pub(crate) struct Service {
     announcement: AboutAnnouncement,
     advertised_names: HashSet<String>,
     session_id: Option<u32>,
@@ -41,15 +45,10 @@ struct RemoteObject {
     introspection: Option<Node>,
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let address = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "127.0.0.1:9955".to_owned());
-    let bus = BusAttachment::new();
-    bus.connect_tcp(address.as_str()).await?;
-    bus.enable_keepalive(Duration::from_secs(10)).await?;
-
+/// Connects the console session on `bus`: subscribes to About
+/// announcements, starts service discovery, runs the command loop and
+/// cancels the subscriptions before returning.
+pub(crate) async fn run(bus: BusAttachment) -> Result<(), Box<dyn Error>> {
     let mut announcements = bus.subscribe_about_announcements();
     bus.who_implements().await?;
     let (discovery_reply, mut discovery) = bus.find_advertised_name("").await?;
@@ -65,7 +64,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .into());
     }
 
-    println!("Connected to AllJoyn router at {address}.");
     println!("Type 'help' for commands. About announcements populate the service list.");
     let input = BufReader::new(tokio::io::stdin());
     let mut lines = input.lines();
@@ -99,7 +97,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn run_console(
+pub(crate) async fn run_console(
     bus: &BusAttachment,
     lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
     announcements: &mut alljoyn::AboutAnnouncementReceiver,

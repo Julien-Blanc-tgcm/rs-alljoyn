@@ -13,9 +13,22 @@ protocolaire et rester couverts par des tests ciblés.
 - `alljoyn-wire/` : crate de base avec le framing des messages, les en-têtes,
   signatures et valeurs wire (`message`, `body`, `encoder`, `parser`) et les
   primitives d'authentification TCP (`auth`) ; réexporté par `alljoyn`.
+  Tout code partagé de framing/encodage entre client et routeur va ici plutôt
+  qu'en duplication.
 - `alljoyn-router/` : routeur AllJoyn en développement incrémental (librairie
   et binaire daemon) ; le MVP déplacé depuis `src/router.rs` y sert de base,
-  et il est réexporté par `alljoyn` pour compatibilité.
+  et il est réexporté par `alljoyn` pour compatibilité. Servi aujourd'hui :
+  noms well-known (sémantique D-Bus complète avec files d'attente),
+  découverte (`AdvertiseName`/`FindAdvertisedName` avec rejeu), match rules
+  (`AddMatch`/`RemoveMatch` évaluées contre les signaux non globaux), cache
+  sessionless (FIFO de 128 messages rejoué sur `AddMatch` avec
+  `sessionless='t'`) et sessions hébergées (`BindSessionPort`/`JoinSession`
+  avec `AcceptSession` côté hôte — délai 5 s —, `LeaveSession`, signaux
+  `SessionJoined`/`SessionLostWithReason`, livraison des signaux de session
+  aux membres via le champ `SessionId`). Modules : `lib.rs` (routage),
+  `names.rs` (table de noms), `standard.rs` (services de bus),
+  `matches.rs` (règles), `sessions.rs` (registre de sessions). Guide dédié :
+  `docs/router.md` ; référence du crate : `alljoyn-router/README.md`.
 - `src/bus.rs` : connexion Tokio, appels/réponses, découverte, annonces About,
   sessions, signaux, proxy, gestion des tâches réseau et erreurs distantes.
 - `src/service.rs`, `src/service_value.rs` : enregistrement de services,
@@ -27,7 +40,10 @@ protocolaire et rester couverts par des tests ciblés.
 - `alljoyn-introspection/` : modèle typé et parseur XML indépendant pour les
   nœuds, interfaces, méthodes, signaux, propriétés, arguments et annotations.
 - `examples/` : console cliente, découverte/introspection et exemples de
-  services bas niveau ou déclaratifs.
+  services bas niveau ou déclaratifs. La logique de la console vit dans
+  `examples/alljoyn_console/app.rs` (module `app`) ; l'exemple
+  `standalone_console` la réutilise via `#[path = "../alljoyn_console/app.rs"]`
+  pour embarquer le routeur dans le même processus.
 - `docs/` : guides en français pour la console, les appels distants,
   l'introspection typée, les services bas niveau ou déclaratifs et les clients
   typés.
@@ -42,6 +58,9 @@ protocolaire et rester couverts par des tests ciblés.
   entrants `org.freedesktop.DBus.Peer.Ping` sont répondus automatiquement dans
   le lecteur réseau : ne pas déplacer ce comportement dans un exemple ou le
   rendre dépendant d'un appel applicatif à `receive()`.
+- Côté routeur, `org.freedesktop.DBus.Peer` (`Ping`, `GetMachineId`) est
+  servie dans `alljoyn-router/src/standard.rs` ; le keepalive du client
+  (`enable_keepalive`) s'appuie dessus, ne pas retirer ce endpoint.
 - Les appels `call`/`call_method` peuvent être bornés avec leurs variantes
   `*_with_timeout`. Abandonner leur future ou annuler sa tâche retire aussi
   l'entrée de réponse en attente ; conserver cette annulation sûre.
@@ -62,6 +81,17 @@ protocolaire et rester couverts par des tests ciblés.
   perdre les détails reçus du pair.
 - Les tests de `tests/router_live.rs` sont ignorés par défaut car ils nécessitent
   un routeur externe.
+- Dans `alljoyn-router`, ne jamais maintenir un garde `Mutex` à travers un
+  `lock().await` imbriqué sur une autre table dans la même expression : lier
+  chaque garde à une variable locale, sinon deadlock.
+- Le cache sessionless du routeur (capacité 128) n'a pas d'éviction à la
+  déconnexion de l'émetteur : une annonce périmée peut être rejouée ; les
+  clients vérifient la joignabilité. Les clés `argN` des match rules sont
+  ignorées et les signaux rejoués gardent leur serial d'origine.
+- Les sessions du routeur ne négocient pas les options (retransmises à l'hôte,
+  options rejoignies vides) et n'émettent pas
+  `SessionMemberAdded`/`SessionMemberRemoved`. Le champ `SessionId` a le code
+  13 dans les en-têtes.
 
 ## Vérifications
 

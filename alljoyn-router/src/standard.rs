@@ -3,15 +3,39 @@
 //! itself: well-known names, advertisements and discovery.
 
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::timeout;
 
 use alljoyn_wire::{encode_body, Endian, HeaderField, Message, MessageType, SignatureType, Value};
 
+use crate::matches::MatchRule;
 use crate::names::{
     is_valid_well_known_name, AdvertiseOutcome, CANCEL_FIND_FAILED, FIND_ALREADY_DISCOVERING,
     FIND_SUCCESS, RELEASE_NOT_OWNER,
 };
-use crate::{RouterInner, ALLJOYN_BUS_SERVICE, DBUS_SERVICE};
+use crate::{RouterInner, ALLJOYN_BUS_SERVICE, DBUS_PEER_SERVICE, DBUS_SERVICE};
 
+/// How long the router waits for the host's `AcceptSession` answer before
+/// rejecting the join.
+const ACCEPT_SESSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// `SessionLost` reason reported to remaining members when a session ends.
+pub(crate) const SESSION_LOST_REASON_SESSION_END: u32 = 1;
+
+/// `org.alljoyn.Bus.Ping` replies: the name resolves to a connected client.
+const PING_REPLY_SUCCESS: u32 = 1;
+/// `org.alljoyn.Bus.Ping` replies: the name is unknown to the router.
+const PING_REPLY_UNKNOWN_NAME: u32 = 4;
+/// `org.alljoyn.Bus.Ping` replies: the name resolves but its owner is no
+/// longer connected to the router.
+const PING_REPLY_UNREACHABLE: u32 = 6;
+
+/// Handles a method call addressed to one of the router's own services and
+/// sends the reply, then any discovery or replayed signals produced as a side
+/// effect, to their destinations.
+///
+/// Every reply carries a router-allocated serial: clients reject messages
+/// with serial 0.
 pub(crate) async fn dispatch_bus_call(inner: &Arc<RouterInner>, source: &str, request: Message) {
     let (mut response, announcements) = build_response(inner, source, &request).await;
     response.serial = inner.forward_serial();
@@ -21,6 +45,12 @@ pub(crate) async fn dispatch_bus_call(inner: &Arc<RouterInner>, source: &str, re
     }
 }
 
+/// Builds the reply for a call to a router service.
+///
+/// Returns the reply message plus extra messages to deliver (discovery
+/// signals, replayed sessionless signals), each paired with the unique name
+/// of its destination client. Handlers return errors with the standard
+/// `org.freedesktop.DBus.Error.*` names so clients can classify them.
 async fn build_response(
     inner: &Arc<RouterInner>,
     source: &str,
@@ -172,11 +202,93 @@ async fn build_response(
                 ),
             }
         }
-        (DBUS_SERVICE, "AddMatch") | (DBUS_SERVICE, "RemoveMatch") => {
-            if let Err(response) = decode_args(source, request) {
-                return (response, Vec::new());
+        (DBUS_SERVICE, "AddMatch") => {
+            let args = match decode_args(source, request) {
+                Ok(args) => args,
+                Err(response) => return (response, Vec::new()),
+            };
+            let [Value::String(rule)] = args.as_slice() else {
+                return (invalid_args(source, request), Vec::new());
+            };
+            let Some(parsed) = MatchRule::parse(rule) else {
+                return (
+                    error_reply(
+                        source,
+                        request,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        &format!("invalid match rule {rule}"),
+                    ),
+                    Vec::new(),
+                );
+            };
+            inner
+                .rules
+                .lock()
+                .await
+                .entry(source.to_owned())
+                .or_default()
+                .push(parsed.clone());
+            let mut announcements = Vec::new();
+            if parsed.wants_sessionless() {
+                let cache = inner.sessionless_cache.lock().await;
+                for cached in cache.iter() {
+                    if parsed.matches_signal(cached, true) {
+                        announcements.push((source.to_owned(), cached.clone()));
+                    }
+                }
             }
-            (method_return(source, request, "", Vec::new()), Vec::new())
+            (
+                method_return(source, request, "", Vec::new()),
+                announcements,
+            )
+        }
+        (DBUS_SERVICE, "RemoveMatch") => {
+            let args = match decode_args(source, request) {
+                Ok(args) => args,
+                Err(response) => return (response, Vec::new()),
+            };
+            let [Value::String(rule)] = args.as_slice() else {
+                return (invalid_args(source, request), Vec::new());
+            };
+            let Some(parsed) = MatchRule::parse(rule) else {
+                return (
+                    error_reply(
+                        source,
+                        request,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        &format!("invalid match rule {rule}"),
+                    ),
+                    Vec::new(),
+                );
+            };
+            let mut rules = inner.rules.lock().await;
+            let removed = if let Some(entries) = rules.get_mut(source) {
+                if let Some(position) = entries.iter().position(|entry| *entry == parsed) {
+                    entries.remove(position);
+                    if entries.is_empty() {
+                        rules.remove(source);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            drop(rules);
+            if removed {
+                (method_return(source, request, "", Vec::new()), Vec::new())
+            } else {
+                (
+                    error_reply(
+                        source,
+                        request,
+                        "org.freedesktop.DBus.Error.MatchRuleNotFound",
+                        &format!("match rule {rule} is not registered"),
+                    ),
+                    Vec::new(),
+                )
+            }
         }
         (ALLJOYN_BUS_SERVICE, "AdvertiseName") => {
             let args = match decode_args(source, request) {
@@ -272,6 +384,107 @@ async fn build_response(
                 announcements,
             )
         }
+        (ALLJOYN_BUS_SERVICE, "BindSessionPort") => {
+            let args = match decode_args(source, request) {
+                Ok(args) => args,
+                Err(response) => return (response, Vec::new()),
+            };
+            let [Value::UInt16(port), options] = args.as_slice() else {
+                return (invalid_args(source, request), Vec::new());
+            };
+            let multipoint = decode_multipoint(options);
+            let reply = match inner
+                .sessions
+                .lock()
+                .await
+                .bind_port(source, *port, multipoint)
+            {
+                Ok(bound) => {
+                    let body = encode_ok(
+                        "uq",
+                        &[
+                            Value::UInt32(crate::sessions::DISPOSITION_OK),
+                            Value::UInt16(bound),
+                        ],
+                    );
+                    method_return(source, request, "uq", body)
+                }
+                Err(()) => {
+                    let body = encode_ok("uq", &[Value::UInt32(2), Value::UInt16(0)]);
+                    method_return(source, request, "uq", body)
+                }
+            };
+            (reply, Vec::new())
+        }
+        (ALLJOYN_BUS_SERVICE, "UnbindSessionPort") => {
+            let args = match decode_args(source, request) {
+                Ok(args) => args,
+                Err(response) => return (response, Vec::new()),
+            };
+            let [Value::UInt16(port)] = args.as_slice() else {
+                return (invalid_args(source, request), Vec::new());
+            };
+            let unbound = inner.sessions.lock().await.unbind_port(source, *port);
+            let disposition = if unbound {
+                crate::sessions::DISPOSITION_OK
+            } else {
+                crate::sessions::DISPOSITION_FAILED
+            };
+            (
+                method_return(source, request, "u", u32_body(disposition)),
+                Vec::new(),
+            )
+        }
+        (ALLJOYN_BUS_SERVICE, "JoinSession") => join_session(inner, source, request).await,
+        (ALLJOYN_BUS_SERVICE, "LeaveSession") => {
+            let args = match decode_args(source, request) {
+                Ok(args) => args,
+                Err(response) => return (response, Vec::new()),
+            };
+            let [Value::UInt32(session_id)] = args.as_slice() else {
+                return (invalid_args(source, request), Vec::new());
+            };
+            let Some(destroyed) = inner.sessions.lock().await.leave(*session_id, source) else {
+                return (method_return(source, request, "u", u32_body(2)), Vec::new());
+            };
+            let announcements = destroyed
+                .into_iter()
+                .filter(|(member, _)| member != source)
+                .map(|(member, id)| {
+                    (
+                        member,
+                        session_lost_signal(
+                            inner.forward_serial(),
+                            id,
+                            SESSION_LOST_REASON_SESSION_END,
+                        ),
+                    )
+                })
+                .collect();
+            (
+                method_return(
+                    source,
+                    request,
+                    "u",
+                    u32_body(crate::sessions::DISPOSITION_OK),
+                ),
+                announcements,
+            )
+        }
+        (ALLJOYN_BUS_SERVICE, "Ping") => {
+            let args = match decode_args(source, request) {
+                Ok(args) => args,
+                Err(response) => return (response, Vec::new()),
+            };
+            let [Value::String(name), Value::UInt32(_timeout)] = args.as_slice() else {
+                return (invalid_args(source, request), Vec::new());
+            };
+            let reply = ping_name(inner, name).await;
+            (
+                method_return(source, request, "u", u32_body(reply)),
+                Vec::new(),
+            )
+        }
         (ALLJOYN_BUS_SERVICE, "CancelFindAdvertisedName") => {
             let args = match decode_args(source, request) {
                 Ok(args) => args,
@@ -291,6 +504,11 @@ async fn build_response(
                 Vec::new(),
             )
         }
+        (DBUS_PEER_SERVICE, "Ping") => (method_return(source, request, "", Vec::new()), Vec::new()),
+        (DBUS_PEER_SERVICE, "GetMachineId") => (
+            method_return(source, request, "s", string_body(&inner.guid)),
+            Vec::new(),
+        ),
         _ => (
             error_reply(
                 source,
@@ -303,6 +521,37 @@ async fn build_response(
     }
 }
 
+/// Answers an `org.alljoyn.Bus.Ping` call for a unique or well-known name.
+///
+/// The check is presence-only: a name that resolves to a client still
+/// connected to the router is reported as reachable even if that client
+/// never answers application-level traffic. The timeout argument of the
+/// `su` signature is accepted for wire compatibility but the router answers
+/// immediately from its connection state.
+async fn ping_name(inner: &Arc<RouterInner>, name: &str) -> u32 {
+    if name == DBUS_SERVICE || name == ALLJOYN_BUS_SERVICE {
+        return PING_REPLY_SUCCESS;
+    }
+    let owner = if name.starts_with(':') {
+        Some(name.to_owned())
+    } else {
+        inner.names.lock().await.owner(name).map(str::to_owned)
+    };
+    match owner {
+        None => PING_REPLY_UNKNOWN_NAME,
+        Some(owner) => {
+            let connected = inner.clients.lock().await.contains_key(&owner);
+            if connected {
+                PING_REPLY_SUCCESS
+            } else {
+                PING_REPLY_UNREACHABLE
+            }
+        }
+    }
+}
+
+/// Builds one `FoundAdvertisedName` signal per discovery subscription
+/// matching `name`.
 async fn found_signals(
     inner: &Arc<RouterInner>,
     name: &str,
@@ -330,6 +579,9 @@ async fn found_signals(
         .collect()
 }
 
+/// Builds one `LostAdvertisedName` signal per discovery subscription
+/// matching `name`; used when an advertisement is withdrawn or its owner
+/// disconnects.
 async fn lost_signals(
     inner: &Arc<RouterInner>,
     name: &str,
@@ -355,6 +607,215 @@ async fn lost_signals(
             )
         })
         .collect()
+}
+
+/// Builds a `FoundAdvertisedName` or `LostAdvertisedName` signal
+/// (signature `sqs`: name, transport, matched prefix) addressed to one finder.
+/// JoinSession reply with a failure disposition and an empty options array.
+fn join_failed_reply(source: &str, request: &Message, disposition: u32) -> Message {
+    method_return(
+        source,
+        request,
+        "uua{sv}",
+        encode_ok(
+            "uua{sv}",
+            &[
+                Value::UInt32(disposition),
+                Value::UInt32(0),
+                empty_options(),
+            ],
+        ),
+    )
+}
+
+/// JoinSession reply for an accepted join: disposition 1, the session id and
+/// the options joined (always empty here).
+fn join_success_reply(source: &str, request: &Message, session_id: u32) -> Message {
+    method_return(
+        source,
+        request,
+        "uua{sv}",
+        encode_ok(
+            "uua{sv}",
+            &[
+                Value::UInt32(crate::sessions::DISPOSITION_OK),
+                Value::UInt32(session_id),
+                empty_options(),
+            ],
+        ),
+    )
+}
+
+fn empty_options() -> Value {
+    Value::Array {
+        element_type: SignatureType::DictEntry(
+            Box::new(SignatureType::String),
+            Box::new(SignatureType::Variant),
+        ),
+        values: Vec::new(),
+    }
+}
+
+/// Whether a session-options dictionary requests a multipoint session
+/// (`multi='b'` entry); unknown or absent entries default to `false`.
+fn decode_multipoint(options: &Value) -> bool {
+    let Value::Array { values, .. } = options else {
+        return false;
+    };
+    values.iter().any(|entry| match entry {
+        Value::DictEntry(key, value) => {
+            key.as_ref() == &Value::String("multi".to_owned())
+                && matches!(
+                    value.as_ref(),
+                    Value::Variant { value, .. } if matches!(value.as_ref(), Value::Boolean(true))
+                )
+        }
+        _ => false,
+    })
+}
+
+/// Builds a `SessionLostWithReason` bus signal (signature `uu`) for one
+/// former session member.
+pub(crate) fn session_lost_signal(serial: u32, session_id: u32, reason: u32) -> Message {
+    Message {
+        endian: Endian::Little,
+        message_type: MessageType::Signal,
+        flags: 0,
+        version: 1,
+        serial,
+        fields: vec![
+            HeaderField::Path("/org/alljoyn/Bus".to_owned()),
+            HeaderField::Interface(ALLJOYN_BUS_SERVICE.to_owned()),
+            HeaderField::Member("SessionLostWithReason".to_owned()),
+            HeaderField::Signature("uu".to_owned()),
+        ],
+        body: encode_ok("uu", &[Value::UInt32(session_id), Value::UInt32(reason)]),
+    }
+}
+
+/// Performs the full join flow: resolve the host, check the bound port, ask
+/// the host through `org.alljoyn.Bus.Peer.Session.AcceptSession`, then create
+/// the session, reply to the joiner and signal `SessionJoined` to the host.
+async fn join_session(
+    inner: &Arc<RouterInner>,
+    source: &str,
+    request: &Message,
+) -> (Message, Vec<(String, Message)>) {
+    let args = match decode_args(source, request) {
+        Ok(args) => args,
+        Err(response) => return (response, Vec::new()),
+    };
+    let [Value::String(host), Value::UInt16(port), options] = args.as_slice() else {
+        return (invalid_args(source, request), Vec::new());
+    };
+    let Some(host_unique) = crate::resolve_destination(inner, host).await else {
+        return (
+            join_failed_reply(source, request, crate::sessions::DISPOSITION_FAILED),
+            Vec::new(),
+        );
+    };
+    let Some(_multipoint) = inner.sessions.lock().await.can_join(&host_unique, *port) else {
+        return (
+            join_failed_reply(source, request, crate::sessions::DISPOSITION_FAILED),
+            Vec::new(),
+        );
+    };
+    let session_id = inner
+        .sessions
+        .lock()
+        .await
+        .create_session(&host_unique, *port);
+    let accept_serial = inner.forward_serial();
+    let (accept_reply, accept_reply_rx) = tokio::sync::oneshot::channel();
+    inner
+        .pending_accepts
+        .lock()
+        .await
+        .insert((host_unique.clone(), accept_serial), accept_reply);
+    let accept_call = Message {
+        endian: Endian::Little,
+        message_type: MessageType::MethodCall,
+        flags: 0,
+        version: 1,
+        serial: accept_serial,
+        fields: vec![
+            HeaderField::Path("/org/alljoyn/Bus/Peer".to_owned()),
+            HeaderField::Interface("org.alljoyn.Bus.Peer.Session".to_owned()),
+            HeaderField::Member("AcceptSession".to_owned()),
+            HeaderField::Sender(ALLJOYN_BUS_SERVICE.to_owned()),
+            HeaderField::Destination(host_unique.clone()),
+            HeaderField::Signature("qusa{sv}".to_owned()),
+        ],
+        body: encode_ok(
+            "qusa{sv}",
+            &[
+                Value::UInt16(*port),
+                Value::UInt32(session_id),
+                string_value(source),
+                options.clone(),
+            ],
+        ),
+    };
+    if !send_to_client(inner, &host_unique, accept_call).await {
+        inner
+            .pending_accepts
+            .lock()
+            .await
+            .remove(&(host_unique, accept_serial));
+        inner.sessions.lock().await.abandon(session_id);
+        return (
+            join_failed_reply(source, request, crate::sessions::DISPOSITION_FAILED),
+            Vec::new(),
+        );
+    }
+    let accepted = match timeout(ACCEPT_SESSION_TIMEOUT, accept_reply_rx).await {
+        Ok(Ok(accepted)) => accepted,
+        _ => false,
+    };
+    inner
+        .pending_accepts
+        .lock()
+        .await
+        .remove(&(host_unique.clone(), accept_serial));
+    if !accepted {
+        inner.sessions.lock().await.abandon(session_id);
+        return (
+            join_failed_reply(source, request, crate::sessions::DISPOSITION_REJECTED),
+            Vec::new(),
+        );
+    }
+    if !inner.sessions.lock().await.add_joiner(session_id, source) {
+        return (
+            join_failed_reply(source, request, crate::sessions::DISPOSITION_FAILED),
+            Vec::new(),
+        );
+    }
+    let joined = Message {
+        endian: Endian::Little,
+        message_type: MessageType::Signal,
+        flags: 0,
+        version: 1,
+        serial: inner.forward_serial(),
+        fields: vec![
+            HeaderField::Path("/org/alljoyn/Bus/Peer".to_owned()),
+            HeaderField::Interface("org.alljoyn.Bus.Peer.Session".to_owned()),
+            HeaderField::Member("SessionJoined".to_owned()),
+            HeaderField::Destination(host_unique.clone()),
+            HeaderField::Signature("qus".to_owned()),
+        ],
+        body: encode_ok(
+            "qus",
+            &[
+                Value::UInt16(*port),
+                Value::UInt32(session_id),
+                string_value(source),
+            ],
+        ),
+    };
+    (
+        join_success_reply(source, request, session_id),
+        vec![(host_unique, joined)],
+    )
 }
 
 pub(crate) fn discovery_signal(
@@ -389,6 +850,8 @@ pub(crate) fn discovery_signal(
     }
 }
 
+/// Replies to a method call whose destination resolves to no client with a
+/// `ServiceUnknown` error, mirroring D-Bus behaviour.
 pub(crate) async fn send_unknown_destination_error(
     inner: &Arc<RouterInner>,
     source: &str,
@@ -404,6 +867,8 @@ pub(crate) async fn send_unknown_destination_error(
     send_to_client(inner, source, error).await;
 }
 
+/// Delivers a message to a connected client by unique name. Returns `false`
+/// when the client is unknown or its outbound queue is closed.
 pub(crate) async fn send_to_client(
     inner: &Arc<RouterInner>,
     unique_name: &str,
@@ -416,6 +881,8 @@ pub(crate) async fn send_to_client(
     }
 }
 
+/// Builds a method-return reply for `request`; the serial is assigned later
+/// by the caller with `RouterInner::forward_serial`.
 fn method_return(source: &str, request: &Message, signature: &str, body: Vec<u8>) -> Message {
     let mut fields = vec![
         HeaderField::ReplySerial(request.serial),
@@ -433,6 +900,8 @@ fn method_return(source: &str, request: &Message, signature: &str, body: Vec<u8>
     }
 }
 
+/// Builds an error reply with the D-Bus `s` body convention (one description
+/// string).
 fn error_reply(source: &str, request: &Message, error_name: &str, text: &str) -> Message {
     let fields = vec![
         HeaderField::ReplySerial(request.serial),
@@ -451,6 +920,7 @@ fn error_reply(source: &str, request: &Message, error_name: &str, text: &str) ->
     }
 }
 
+/// Standard `InvalidArgs` error for calls whose body does not decode.
 fn invalid_args(source: &str, request: &Message) -> Message {
     error_reply(
         source,
@@ -460,12 +930,15 @@ fn invalid_args(source: &str, request: &Message) -> Message {
     )
 }
 
+/// Decodes the call body, converting a decode failure into an `InvalidArgs`
+/// error reply.
 fn decode_args(source: &str, request: &Message) -> Result<Vec<Value>, Message> {
     request
         .decode_body()
         .map_err(|_| invalid_args(source, request))
 }
 
+/// Reads a string-valued header field (path, interface or member).
 fn header_string(message: &Message, code: u8) -> Option<String> {
     message.fields.iter().find_map(|field| match field {
         HeaderField::Path(value) if code == 1 => Some(value.clone()),
@@ -479,6 +952,8 @@ fn string_value(value: &str) -> Value {
     Value::String(value.to_owned())
 }
 
+/// Encodes a body that must always succeed; panics on a bug, not on client
+/// input.
 fn encode_ok(signature: &str, values: &[Value]) -> Vec<u8> {
     encode_body(Endian::Little, signature, values).expect("static router reply signatures encode")
 }
