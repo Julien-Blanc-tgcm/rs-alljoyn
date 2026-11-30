@@ -3,10 +3,11 @@
 //! The current implementation covers TCP authentication (`ANONYMOUS`),
 //! D-Bus/AllJoyn hello exchanges, unique name attribution, routing by unique
 //! and well-known name, the standard `org.freedesktop.DBus` and
-//! `org.alljoyn.Bus` name and discovery methods, and sessionless/
-//! global-broadcast signal flooding, match-rule based signal delivery and a
-//! replayable sessionless signal cache. Sessions and bus-to-bus relaying are
-//! planned next.
+//! `org.alljoyn.Bus` name and discovery methods, sessionless/
+//! global-broadcast signal flooding, match-rule based signal delivery, a
+//! replayable sessionless signal cache, and hosted sessions (bind, join with
+//! host acceptance, leave, session-scoped signal delivery). Bus-to-bus
+//! relaying is planned next.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -21,7 +22,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, ToSocketAddrs},
-    sync::{broadcast, mpsc, Mutex},
+    sync::{broadcast, mpsc, oneshot, Mutex},
     task::JoinHandle,
 };
 
@@ -32,6 +33,7 @@ use alljoyn_wire::{
 
 mod matches;
 mod names;
+mod sessions;
 mod standard;
 
 const DBUS_SERVICE: &str = "org.freedesktop.DBus";
@@ -128,6 +130,8 @@ struct RouterInner {
     names: Mutex<names::NameTable>,
     rules: Mutex<HashMap<String, Vec<matches::MatchRule>>>,
     sessionless_cache: Mutex<VecDeque<Message>>,
+    sessions: Mutex<sessions::SessionTable>,
+    pending_accepts: Mutex<HashMap<(String, u32), oneshot::Sender<bool>>>,
     events: broadcast::Sender<RouterEvent>,
 }
 
@@ -136,9 +140,9 @@ struct RouterInner {
 /// It implements TCP authentication and D-Bus/BusHello exchanges, routes
 /// method calls, replies, errors and explicitly addressed signals by unique or
 /// well-known name, answers the standard `org.freedesktop.DBus` and
-/// `org.alljoyn.Bus` name and discovery methods, delivers broadcast signals
-/// according to match rules, and caches sessionless signals to replay them to
-/// late subscribers.
+/// `org.alljoyn.Bus` name, discovery and session methods, delivers signals by
+/// match rules, session membership, broadcast flags, and caches sessionless
+/// signals to replay them to late subscribers.
 pub struct Router {
     listener: TcpListener,
     inner: Arc<RouterInner>,
@@ -166,6 +170,8 @@ impl Router {
                 names: Mutex::new(names::NameTable::new()),
                 rules: Mutex::new(HashMap::new()),
                 sessionless_cache: Mutex::new(VecDeque::new()),
+                sessions: Mutex::new(sessions::SessionTable::new()),
+                pending_accepts: Mutex::new(HashMap::new()),
                 events,
             }),
         })
@@ -283,6 +289,20 @@ where
         .await
         .retain(|(callee, _), (caller, _)| callee != &unique_name && caller != &unique_name);
     inner.rules.lock().await.remove(&unique_name);
+    inner
+        .pending_accepts
+        .lock()
+        .await
+        .retain(|(host, _), _| host != &unique_name);
+    let lost_sessions = inner.sessions.lock().await.remove_client(&unique_name);
+    for (member, session_id) in lost_sessions {
+        let signal = standard::session_lost_signal(
+            inner.forward_serial(),
+            session_id,
+            standard::SESSION_LOST_REASON_SESSION_END,
+        );
+        standard::send_to_client(&inner, &member, signal).await;
+    }
     let lost_advertisements = inner.names.lock().await.remove_client(&unique_name);
     for (name, transport) in lost_advertisements {
         let finders = inner.names.lock().await.matching_finders(&name);
@@ -544,6 +564,19 @@ async fn route_message(
                     "reply has no reply-serial header",
                 ));
             };
+            if let Some(pending) = inner
+                .pending_accepts
+                .lock()
+                .await
+                .remove(&(source.to_owned(), reply_serial))
+            {
+                let accepted = message.message_type == MessageType::MethodReturn
+                    && message
+                        .decode_body()
+                        .is_ok_and(|args| matches!(args.as_slice(), [Value::Boolean(true)]));
+                let _ = pending.send(accepted);
+                return Ok(());
+            }
             let Some((caller, original_serial)) = inner
                 .routes
                 .lock()
@@ -593,16 +626,28 @@ async fn route_message(
                     .map_err(|_| RouterError::InvalidHandshake("destination connection closed"))?;
             } else {
                 set_field(&mut message.fields, HeaderField::Sender(source.to_owned()));
+                let session_id = message.fields.iter().find_map(|field| match field {
+                    HeaderField::SessionId(id) => Some(*id),
+                    _ => None,
+                });
                 let sessionless = message.flags & SIGNAL_FLAG_SESSIONLESS != 0;
                 let global_broadcast = message.flags & SIGNAL_FLAG_GLOBAL_BROADCAST != 0;
-                if sessionless {
+                if session_id.is_none() && sessionless {
                     let mut cache = inner.sessionless_cache.lock().await;
                     if cache.len() >= SESSIONLESS_CACHE_CAPACITY {
                         cache.pop_front();
                     }
                     cache.push_back(message.clone());
                 }
-                let recipients = if global_broadcast {
+                let recipients = if let Some(session_id) = session_id {
+                    let members = inner.sessions.lock().await.members(session_id);
+                    let clients = inner.clients.lock().await;
+                    members
+                        .into_iter()
+                        .filter(|name| name != source)
+                        .filter_map(|name| clients.get(&name).cloned())
+                        .collect::<Vec<_>>()
+                } else if global_broadcast {
                     inner
                         .clients
                         .lock()
@@ -670,7 +715,7 @@ mod tests {
     use super::*;
     use alljoyn::{
         BusAttachment, BusError, DiscoveryEvent, FindAdvertisedNameReply, ReleaseNameReply,
-        RequestNameReply, REQUEST_NAME_DO_NOT_QUEUE,
+        RequestNameReply, SessionOptions, SessionPortEvent, REQUEST_NAME_DO_NOT_QUEUE,
     };
     use alljoyn_wire::Value;
 
@@ -1166,6 +1211,236 @@ mod tests {
 
         subscriber.disconnect().await;
         sender_bus.disconnect().await;
+        router_task.abort();
+        let _ = router_task.await;
+    }
+
+    #[tokio::test]
+    async fn sessions_bind_join_and_exchange_session_signals() {
+        let (address, router_task) = start_router().await;
+        let host = Arc::new(connect(address).await);
+        let joiner = Arc::new(connect(address).await);
+        host.request_name("org.example.Host", 0).await.unwrap();
+
+        let (port, mut receiver) = host
+            .bind_session_port(42, SessionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(port, 42);
+
+        let joiner_task = {
+            let joiner = Arc::clone(&joiner);
+            tokio::spawn(async move { joiner.join_session("org.example.Host", 42).await })
+        };
+        let request = receiver.recv().await.unwrap();
+        let SessionPortEvent::JoinRequested(join_request) = request else {
+            panic!("expected a join request");
+        };
+        assert_eq!(join_request.session_port, 42);
+        assert_eq!(join_request.joiner, joiner.unique_name().unwrap());
+        receiver.respond_to_join(&join_request, true).await.unwrap();
+
+        let session_id = joiner_task.await.unwrap().unwrap();
+        assert_ne!(session_id, 0);
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            SessionPortEvent::Joined {
+                session_port: 42,
+                session_id: joined_id,
+                ..
+            } if joined_id == session_id
+        ));
+
+        joiner
+            .emit_signal(
+                "/org/example",
+                "org.example.Events",
+                "Fired",
+                "s",
+                &[Value::String("ping".to_owned())],
+                Some(session_id),
+            )
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), host.receive())
+            .await
+            .expect("host should receive the session signal")
+            .unwrap();
+        assert_eq!(
+            received.field(13),
+            Some(&HeaderField::SessionId(session_id))
+        );
+        assert_eq!(
+            received.field(7),
+            Some(&HeaderField::Sender(joiner.unique_name().unwrap()))
+        );
+        assert_eq!(
+            received.decode_body().unwrap(),
+            vec![Value::String("ping".to_owned())]
+        );
+
+        host.emit_signal(
+            "/org/example",
+            "org.example.Events",
+            "Fired",
+            "s",
+            &[Value::String("pong".to_owned())],
+            Some(session_id),
+        )
+        .await
+        .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), joiner.receive())
+            .await
+            .expect("joiner should receive the session signal")
+            .unwrap();
+        assert_eq!(
+            received.field(7),
+            Some(&HeaderField::Sender(host.unique_name().unwrap()))
+        );
+
+        joiner.leave_session(session_id).await.unwrap();
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            SessionPortEvent::Lost {
+                session_id: lost_id,
+                reason: Some(1),
+                disposition: None,
+            } if lost_id == session_id
+        ));
+
+        joiner
+            .emit_signal(
+                "/org/example",
+                "org.example.Events",
+                "Fired",
+                "s",
+                &[Value::String("stale".to_owned())],
+                Some(session_id),
+            )
+            .await
+            .unwrap();
+        let stale = tokio::time::timeout(Duration::from_millis(100), host.receive()).await;
+        assert!(
+            stale.is_err(),
+            "signals of a destroyed session must not be delivered"
+        );
+
+        joiner.disconnect().await;
+        host.disconnect().await;
+        router_task.abort();
+        let _ = router_task.await;
+    }
+
+    #[tokio::test]
+    async fn join_requests_honour_host_acceptance_and_port_state() {
+        let (address, router_task) = start_router().await;
+        let host = Arc::new(connect(address).await);
+        let joiner_one = Arc::new(connect(address).await);
+        let joiner_two = Arc::new(connect(address).await);
+        host.request_name("org.example.Host", 0).await.unwrap();
+        let (port, mut receiver) = host
+            .bind_session_port(43, SessionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(port, 43);
+
+        let rejected = {
+            let joiner_one = Arc::clone(&joiner_one);
+            tokio::spawn(async move { joiner_one.join_session("org.example.Host", 43).await })
+        };
+        let request = receiver.recv().await.unwrap();
+        let SessionPortEvent::JoinRequested(join_request) = request else {
+            panic!("expected a join request");
+        };
+        receiver
+            .respond_to_join(&join_request, false)
+            .await
+            .unwrap();
+        assert!(matches!(
+            rejected.await.unwrap(),
+            Err(BusError::JoinSessionFailed(5))
+        ));
+
+        let joiner_two_task = {
+            let joiner_two = Arc::clone(&joiner_two);
+            tokio::spawn(async move { joiner_two.join_session("org.example.Host", 43).await })
+        };
+        let request = receiver.recv().await.unwrap();
+        let SessionPortEvent::JoinRequested(join_request) = request else {
+            panic!("expected a join request");
+        };
+        receiver.respond_to_join(&join_request, true).await.unwrap();
+        let session_id = joiner_two_task.await.unwrap().unwrap();
+        assert_ne!(session_id, 0);
+
+        let late = connect(address).await;
+        let refused = late.join_session("org.example.Host", 43).await.unwrap_err();
+        assert!(
+            matches!(refused, BusError::JoinSessionFailed(2)),
+            "a non-multipoint port already in use must refuse the join"
+        );
+        let no_port = late.join_session("org.example.Host", 44).await.unwrap_err();
+        assert!(matches!(no_port, BusError::JoinSessionFailed(2)));
+        let no_host = late
+            .join_session("org.example.Nobody", 43)
+            .await
+            .unwrap_err();
+        assert!(matches!(no_host, BusError::JoinSessionFailed(2)));
+
+        host.unbind_session_port(43).await.unwrap();
+        let unbound = late.join_session("org.example.Host", 43).await.unwrap_err();
+        assert!(matches!(unbound, BusError::JoinSessionFailed(2)));
+
+        joiner_two.disconnect().await;
+        late.disconnect().await;
+        joiner_one.disconnect().await;
+        host.disconnect().await;
+        router_task.abort();
+        let _ = router_task.await;
+    }
+
+    #[tokio::test]
+    async fn host_disconnect_destroys_sessions_for_joiners() {
+        let (address, router_task) = start_router().await;
+        let host = Arc::new(connect(address).await);
+        let joiner = Arc::new(connect(address).await);
+        host.request_name("org.example.Host", 0).await.unwrap();
+        let (port, mut receiver) = host
+            .bind_session_port(45, SessionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(port, 45);
+
+        let joiner_task = tokio::spawn({
+            let joiner = Arc::clone(&joiner);
+            async move { joiner.join_session("org.example.Host", 45).await }
+        });
+        let request = receiver.recv().await.unwrap();
+        let SessionPortEvent::JoinRequested(join_request) = request else {
+            panic!("expected a join request");
+        };
+        receiver.respond_to_join(&join_request, true).await.unwrap();
+        let session_id = joiner_task.await.unwrap().unwrap();
+
+        host.disconnect().await;
+        let lost = tokio::time::timeout(Duration::from_secs(2), joiner.receive())
+            .await
+            .expect("joiner should be notified of the lost session")
+            .unwrap();
+        assert_eq!(
+            lost.field(2),
+            Some(&HeaderField::Interface("org.alljoyn.Bus".to_owned()))
+        );
+        assert_eq!(
+            lost.field(3),
+            Some(&HeaderField::Member("SessionLostWithReason".to_owned()))
+        );
+        assert_eq!(
+            lost.decode_body().unwrap(),
+            vec![Value::UInt32(session_id), Value::UInt32(1)]
+        );
+
+        joiner.disconnect().await;
         router_task.abort();
         let _ = router_task.await;
     }
