@@ -4,11 +4,12 @@
 //! D-Bus/AllJoyn hello exchanges, unique name attribution, routing by unique
 //! and well-known name, the standard `org.freedesktop.DBus` and
 //! `org.alljoyn.Bus` name and discovery methods, and sessionless/
-//! global-broadcast signal flooding. Match-rule filtering, sessions and
-//! bus-to-bus relaying are planned next.
+//! global-broadcast signal flooding, match-rule based signal delivery and a
+//! replayable sessionless signal cache. Sessions and bus-to-bus relaying are
+//! planned next.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt, io,
     net::SocketAddr,
     sync::{
@@ -29,11 +30,16 @@ use alljoyn_wire::{
     read_message, DecodeError, EncodeError, Endian, HeaderField, Message, MessageType, Value,
 };
 
+mod matches;
 mod names;
 mod standard;
 
 const DBUS_SERVICE: &str = "org.freedesktop.DBus";
 const ALLJOYN_BUS_SERVICE: &str = "org.alljoyn.Bus";
+
+const SIGNAL_FLAG_SESSIONLESS: u8 = 0x10;
+const SIGNAL_FLAG_GLOBAL_BROADCAST: u8 = 0x20;
+const SESSIONLESS_CACHE_CAPACITY: usize = 128;
 
 const ALLJOYN_PROTOCOL_VERSION: u32 = 12;
 const MAX_CLIENTS: usize = 1024;
@@ -106,6 +112,12 @@ pub enum RouterEvent {
     ConnectionError { reason: String },
 }
 
+/// Shared router state, guarded by one mutex per table.
+///
+/// Locks must never be held across a nested `lock().await` on another table
+/// within the same expression: bind each guard to a local variable first
+/// (temporary guards live until the end of the enclosing expression and
+/// deadlock otherwise).
 struct RouterInner {
     guid: String,
     unique_prefix: String,
@@ -114,6 +126,8 @@ struct RouterInner {
     clients: Mutex<HashMap<String, mpsc::Sender<Message>>>,
     routes: Mutex<HashMap<(String, u32), (String, u32)>>,
     names: Mutex<names::NameTable>,
+    rules: Mutex<HashMap<String, Vec<matches::MatchRule>>>,
+    sessionless_cache: Mutex<VecDeque<Message>>,
     events: broadcast::Sender<RouterEvent>,
 }
 
@@ -122,14 +136,17 @@ struct RouterInner {
 /// It implements TCP authentication and D-Bus/BusHello exchanges, routes
 /// method calls, replies, errors and explicitly addressed signals by unique or
 /// well-known name, answers the standard `org.freedesktop.DBus` and
-/// `org.alljoyn.Bus` name and discovery methods, and floods sessionless/
-/// global-broadcast signals to every other client.
+/// `org.alljoyn.Bus` name and discovery methods, delivers broadcast signals
+/// according to match rules, and caches sessionless signals to replay them to
+/// late subscribers.
 pub struct Router {
     listener: TcpListener,
     inner: Arc<RouterInner>,
 }
 
 impl Router {
+    /// Binds a TCP listener and prepares the router state. Clients are served
+    /// by [`Router::run`].
     pub async fn bind<A>(address: A) -> Result<Self, RouterError>
     where
         A: ToSocketAddrs,
@@ -147,23 +164,31 @@ impl Router {
                 clients: Mutex::new(HashMap::new()),
                 routes: Mutex::new(HashMap::new()),
                 names: Mutex::new(names::NameTable::new()),
+                rules: Mutex::new(HashMap::new()),
+                sessionless_cache: Mutex::new(VecDeque::new()),
                 events,
             }),
         })
     }
 
+    /// The address the listener is bound to, useful when binding port 0.
     pub fn local_addr(&self) -> Result<SocketAddr, RouterError> {
         self.listener.local_addr().map_err(RouterError::Io)
     }
 
+    /// The router's global GUID, advertised during TCP authentication.
     pub fn global_guid(&self) -> &str {
         &self.inner.guid
     }
 
+    /// Receives connection lifecycle events (connect, disconnect, errors).
     pub fn subscribe(&self) -> broadcast::Receiver<RouterEvent> {
         self.inner.events.subscribe()
     }
 
+    /// Accepts clients forever. Each connection is handled in its own task;
+    /// a per-connection error only ends that task and emits a
+    /// [`RouterEvent::ConnectionError`].
     pub async fn run(self) -> Result<(), RouterError> {
         loop {
             let (stream, _) = self.listener.accept().await?;
@@ -180,6 +205,7 @@ impl Router {
 }
 
 impl RouterInner {
+    /// Allocates the next unique bus name `:{guid-prefix}.{counter}`.
     fn unique_name(&self) -> String {
         let id = self
             .next_unique_id
@@ -188,6 +214,8 @@ impl RouterInner {
         format!("{}{id}", self.unique_prefix)
     }
 
+    /// Allocates a serial for a router-originated message, skipping 0 which
+    /// clients reject.
     fn forward_serial(&self) -> u32 {
         loop {
             let serial = self
@@ -254,6 +282,7 @@ where
         .lock()
         .await
         .retain(|(callee, _), (caller, _)| callee != &unique_name && caller != &unique_name);
+    inner.rules.lock().await.remove(&unique_name);
     let lost_advertisements = inner.names.lock().await.remove_client(&unique_name);
     for (name, transport) in lost_advertisements {
         let finders = inner.names.lock().await.matching_finders(&name);
@@ -562,13 +591,41 @@ async fn route_message(
                     .send(message)
                     .await
                     .map_err(|_| RouterError::InvalidHandshake("destination connection closed"))?;
-            } else if message.flags & (0x10 | 0x20) != 0 {
+            } else {
                 set_field(&mut message.fields, HeaderField::Sender(source.to_owned()));
-                let recipients = {
-                    let clients = inner.clients.lock().await;
-                    clients
+                let sessionless = message.flags & SIGNAL_FLAG_SESSIONLESS != 0;
+                let global_broadcast = message.flags & SIGNAL_FLAG_GLOBAL_BROADCAST != 0;
+                if sessionless {
+                    let mut cache = inner.sessionless_cache.lock().await;
+                    if cache.len() >= SESSIONLESS_CACHE_CAPACITY {
+                        cache.pop_front();
+                    }
+                    cache.push_back(message.clone());
+                }
+                let recipients = if global_broadcast {
+                    inner
+                        .clients
+                        .lock()
+                        .await
                         .iter()
                         .filter(|(name, _)| name.as_str() != source)
+                        .map(|(_, sender)| sender.clone())
+                        .collect::<Vec<_>>()
+                } else {
+                    let rules = inner.rules.lock().await;
+                    inner
+                        .clients
+                        .lock()
+                        .await
+                        .iter()
+                        .filter(|(name, _)| {
+                            name.as_str() != source
+                                && rules.get(*name).is_some_and(|client_rules| {
+                                    client_rules
+                                        .iter()
+                                        .any(|rule| rule.matches_signal(&message, sessionless))
+                                })
+                        })
                         .map(|(_, sender)| sender.clone())
                         .collect::<Vec<_>>()
                 };
@@ -608,6 +665,7 @@ fn set_field(fields: &mut Vec<HeaderField>, field: HeaderField) {
 mod tests {
     use std::net::SocketAddr;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use super::*;
     use alljoyn::{
@@ -968,6 +1026,146 @@ mod tests {
         );
 
         finder.disconnect().await;
+        router_task.abort();
+        let _ = router_task.await;
+    }
+
+    fn sessionless_signal(interface: &str) -> Message {
+        Message {
+            endian: Endian::Little,
+            message_type: MessageType::Signal,
+            flags: SIGNAL_FLAG_SESSIONLESS,
+            version: 1,
+            serial: 0,
+            fields: vec![
+                HeaderField::Path("/org/example".to_owned()),
+                HeaderField::Interface(interface.to_owned()),
+                HeaderField::Member("Fired".to_owned()),
+            ],
+            body: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn replays_cached_sessionless_signals_on_add_match() {
+        let (address, router_task) = start_router().await;
+        let announcer = connect(address).await;
+        announcer
+            .emit_sessionless_signal(
+                "/About",
+                "org.alljoyn.About",
+                "Announce",
+                "s",
+                &[Value::String("hello".to_owned())],
+            )
+            .await
+            .unwrap();
+
+        let subscriber = connect(address).await;
+        let _announcements = subscriber.subscribe_about_announcements();
+        subscriber.who_implements().await.unwrap();
+
+        let replayed = tokio::time::timeout(Duration::from_secs(2), subscriber.receive())
+            .await
+            .expect("cached sessionless signal should be replayed")
+            .unwrap();
+        assert_eq!(replayed.message_type, MessageType::Signal);
+        assert_eq!(
+            replayed.field(2),
+            Some(&HeaderField::Interface("org.alljoyn.About".to_owned()))
+        );
+        assert_eq!(
+            replayed.field(3),
+            Some(&HeaderField::Member("Announce".to_owned()))
+        );
+        assert_eq!(
+            replayed.field(7),
+            Some(&HeaderField::Sender(announcer.unique_name().unwrap()))
+        );
+        assert_eq!(
+            replayed.decode_body().unwrap(),
+            vec![Value::String("hello".to_owned())]
+        );
+
+        subscriber.disconnect().await;
+        announcer.disconnect().await;
+        router_task.abort();
+        let _ = router_task.await;
+    }
+
+    #[tokio::test]
+    async fn delivers_non_broadcast_signals_only_to_matching_rules() {
+        let (address, router_task) = start_router().await;
+        let sender_bus = connect(address).await;
+        let subscriber = connect(address).await;
+        subscriber
+            .subscribe_signal(None, "/org/example", "org.example.Events", "Fired", None)
+            .await
+            .unwrap();
+
+        sender_bus
+            .send(sessionless_signal("org.example.Events"))
+            .await
+            .unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(2), subscriber.receive())
+            .await
+            .expect("matching signal should be delivered")
+            .unwrap();
+        assert_eq!(
+            delivered.field(2),
+            Some(&HeaderField::Interface("org.example.Events".to_owned()))
+        );
+
+        sender_bus
+            .send(sessionless_signal("org.example.Other"))
+            .await
+            .unwrap();
+        let missed = tokio::time::timeout(Duration::from_millis(100), subscriber.receive()).await;
+        assert!(missed.is_err(), "non-matching signal must not be delivered");
+
+        subscriber.disconnect().await;
+        sender_bus.disconnect().await;
+        router_task.abort();
+        let _ = router_task.await;
+    }
+
+    #[tokio::test]
+    async fn remove_match_stops_signal_delivery() {
+        let (address, router_task) = start_router().await;
+        let sender_bus = connect(address).await;
+        let subscriber = connect(address).await;
+        let mut receiver = subscriber
+            .subscribe_signal(None, "/org/example", "org.example.Events", "Fired", None)
+            .await
+            .unwrap();
+
+        sender_bus
+            .send(sessionless_signal("org.example.Events"))
+            .await
+            .unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(2), subscriber.receive())
+            .await
+            .expect("matching signal should be delivered")
+            .unwrap();
+        assert_eq!(
+            delivered.field(2),
+            Some(&HeaderField::Interface("org.example.Events".to_owned()))
+        );
+
+        receiver.unsubscribe().await.unwrap();
+
+        sender_bus
+            .send(sessionless_signal("org.example.Events"))
+            .await
+            .unwrap();
+        let missed = tokio::time::timeout(Duration::from_millis(100), subscriber.receive()).await;
+        assert!(
+            missed.is_err(),
+            "signal must not be delivered after RemoveMatch"
+        );
+
+        subscriber.disconnect().await;
+        sender_bus.disconnect().await;
         router_task.abort();
         let _ = router_task.await;
     }

@@ -6,12 +6,19 @@ use std::sync::Arc;
 
 use alljoyn_wire::{encode_body, Endian, HeaderField, Message, MessageType, SignatureType, Value};
 
+use crate::matches::MatchRule;
 use crate::names::{
     is_valid_well_known_name, AdvertiseOutcome, CANCEL_FIND_FAILED, FIND_ALREADY_DISCOVERING,
     FIND_SUCCESS, RELEASE_NOT_OWNER,
 };
 use crate::{RouterInner, ALLJOYN_BUS_SERVICE, DBUS_SERVICE};
 
+/// Handles a method call addressed to one of the router's own services and
+/// sends the reply, then any discovery or replayed signals produced as a side
+/// effect, to their destinations.
+///
+/// Every reply carries a router-allocated serial: clients reject messages
+/// with serial 0.
 pub(crate) async fn dispatch_bus_call(inner: &Arc<RouterInner>, source: &str, request: Message) {
     let (mut response, announcements) = build_response(inner, source, &request).await;
     response.serial = inner.forward_serial();
@@ -21,6 +28,12 @@ pub(crate) async fn dispatch_bus_call(inner: &Arc<RouterInner>, source: &str, re
     }
 }
 
+/// Builds the reply for a call to a router service.
+///
+/// Returns the reply message plus extra messages to deliver (discovery
+/// signals, replayed sessionless signals), each paired with the unique name
+/// of its destination client. Handlers return errors with the standard
+/// `org.freedesktop.DBus.Error.*` names so clients can classify them.
 async fn build_response(
     inner: &Arc<RouterInner>,
     source: &str,
@@ -172,11 +185,93 @@ async fn build_response(
                 ),
             }
         }
-        (DBUS_SERVICE, "AddMatch") | (DBUS_SERVICE, "RemoveMatch") => {
-            if let Err(response) = decode_args(source, request) {
-                return (response, Vec::new());
+        (DBUS_SERVICE, "AddMatch") => {
+            let args = match decode_args(source, request) {
+                Ok(args) => args,
+                Err(response) => return (response, Vec::new()),
+            };
+            let [Value::String(rule)] = args.as_slice() else {
+                return (invalid_args(source, request), Vec::new());
+            };
+            let Some(parsed) = MatchRule::parse(rule) else {
+                return (
+                    error_reply(
+                        source,
+                        request,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        &format!("invalid match rule {rule}"),
+                    ),
+                    Vec::new(),
+                );
+            };
+            inner
+                .rules
+                .lock()
+                .await
+                .entry(source.to_owned())
+                .or_default()
+                .push(parsed.clone());
+            let mut announcements = Vec::new();
+            if parsed.wants_sessionless() {
+                let cache = inner.sessionless_cache.lock().await;
+                for cached in cache.iter() {
+                    if parsed.matches_signal(cached, true) {
+                        announcements.push((source.to_owned(), cached.clone()));
+                    }
+                }
             }
-            (method_return(source, request, "", Vec::new()), Vec::new())
+            (
+                method_return(source, request, "", Vec::new()),
+                announcements,
+            )
+        }
+        (DBUS_SERVICE, "RemoveMatch") => {
+            let args = match decode_args(source, request) {
+                Ok(args) => args,
+                Err(response) => return (response, Vec::new()),
+            };
+            let [Value::String(rule)] = args.as_slice() else {
+                return (invalid_args(source, request), Vec::new());
+            };
+            let Some(parsed) = MatchRule::parse(rule) else {
+                return (
+                    error_reply(
+                        source,
+                        request,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        &format!("invalid match rule {rule}"),
+                    ),
+                    Vec::new(),
+                );
+            };
+            let mut rules = inner.rules.lock().await;
+            let removed = if let Some(entries) = rules.get_mut(source) {
+                if let Some(position) = entries.iter().position(|entry| *entry == parsed) {
+                    entries.remove(position);
+                    if entries.is_empty() {
+                        rules.remove(source);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            drop(rules);
+            if removed {
+                (method_return(source, request, "", Vec::new()), Vec::new())
+            } else {
+                (
+                    error_reply(
+                        source,
+                        request,
+                        "org.freedesktop.DBus.Error.MatchRuleNotFound",
+                        &format!("match rule {rule} is not registered"),
+                    ),
+                    Vec::new(),
+                )
+            }
         }
         (ALLJOYN_BUS_SERVICE, "AdvertiseName") => {
             let args = match decode_args(source, request) {
@@ -303,6 +398,8 @@ async fn build_response(
     }
 }
 
+/// Builds one `FoundAdvertisedName` signal per discovery subscription
+/// matching `name`.
 async fn found_signals(
     inner: &Arc<RouterInner>,
     name: &str,
@@ -330,6 +427,9 @@ async fn found_signals(
         .collect()
 }
 
+/// Builds one `LostAdvertisedName` signal per discovery subscription
+/// matching `name`; used when an advertisement is withdrawn or its owner
+/// disconnects.
 async fn lost_signals(
     inner: &Arc<RouterInner>,
     name: &str,
@@ -357,6 +457,8 @@ async fn lost_signals(
         .collect()
 }
 
+/// Builds a `FoundAdvertisedName` or `LostAdvertisedName` signal
+/// (signature `sqs`: name, transport, matched prefix) addressed to one finder.
 pub(crate) fn discovery_signal(
     serial: u32,
     member: &str,
@@ -389,6 +491,8 @@ pub(crate) fn discovery_signal(
     }
 }
 
+/// Replies to a method call whose destination resolves to no client with a
+/// `ServiceUnknown` error, mirroring D-Bus behaviour.
 pub(crate) async fn send_unknown_destination_error(
     inner: &Arc<RouterInner>,
     source: &str,
@@ -404,6 +508,8 @@ pub(crate) async fn send_unknown_destination_error(
     send_to_client(inner, source, error).await;
 }
 
+/// Delivers a message to a connected client by unique name. Returns `false`
+/// when the client is unknown or its outbound queue is closed.
 pub(crate) async fn send_to_client(
     inner: &Arc<RouterInner>,
     unique_name: &str,
@@ -416,6 +522,8 @@ pub(crate) async fn send_to_client(
     }
 }
 
+/// Builds a method-return reply for `request`; the serial is assigned later
+/// by the caller with `RouterInner::forward_serial`.
 fn method_return(source: &str, request: &Message, signature: &str, body: Vec<u8>) -> Message {
     let mut fields = vec![
         HeaderField::ReplySerial(request.serial),
@@ -433,6 +541,8 @@ fn method_return(source: &str, request: &Message, signature: &str, body: Vec<u8>
     }
 }
 
+/// Builds an error reply with the D-Bus `s` body convention (one description
+/// string).
 fn error_reply(source: &str, request: &Message, error_name: &str, text: &str) -> Message {
     let fields = vec![
         HeaderField::ReplySerial(request.serial),
@@ -451,6 +561,7 @@ fn error_reply(source: &str, request: &Message, error_name: &str, text: &str) ->
     }
 }
 
+/// Standard `InvalidArgs` error for calls whose body does not decode.
 fn invalid_args(source: &str, request: &Message) -> Message {
     error_reply(
         source,
@@ -460,12 +571,15 @@ fn invalid_args(source: &str, request: &Message) -> Message {
     )
 }
 
+/// Decodes the call body, converting a decode failure into an `InvalidArgs`
+/// error reply.
 fn decode_args(source: &str, request: &Message) -> Result<Vec<Value>, Message> {
     request
         .decode_body()
         .map_err(|_| invalid_args(source, request))
 }
 
+/// Reads a string-valued header field (path, interface or member).
 fn header_string(message: &Message, code: u8) -> Option<String> {
     message.fields.iter().find_map(|field| match field {
         HeaderField::Path(value) if code == 1 => Some(value.clone()),
@@ -479,6 +593,8 @@ fn string_value(value: &str) -> Value {
     Value::String(value.to_owned())
 }
 
+/// Encodes a body that must always succeed; panics on a bug, not on client
+/// input.
 fn encode_ok(signature: &str, values: &[Value]) -> Vec<u8> {
     encode_body(Endian::Little, signature, values).expect("static router reply signatures encode")
 }
