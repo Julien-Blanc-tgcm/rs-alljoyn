@@ -38,8 +38,9 @@ Le crate est découpé en modules :
 | --- | --- |
 | `lib.rs` | `Router` (écoute, acceptation), `serve_client` (auth + hello + boucles de lecture/écriture) et `route_message` (décision de routage) |
 | `names.rs` | Table des noms well-known : propriétaires, flags de demande, files d'attente, annonces et abonnements de découverte |
-| `standard.rs` | Réponses aux appels adressés aux services de bus du routeur, et construction des signaux de découverte |
+| `standard.rs` | Réponses aux appels adressés aux services de bus du routeur, construction des signaux de découverte et gestion des sessions |
 | `matches.rs` | Parsing des match rules D-Bus et évaluation contre les signaux |
+| `sessions.rs` | Registre des sessions : ports liés, membres, ids de session |
 
 L'état du routeur vit dans `RouterInner`, une structure partagée dont chaque
 table est protégée par un `Mutex` Tokio :
@@ -48,6 +49,8 @@ table est protégée par un `Mutex` Tokio :
 - `names` : table des noms well-known (`names::NameTable`) ;
 - `rules` : nom unique → match rules installées par ce client ;
 - `sessionless_cache` : file FIFO des derniers signaux sessionless ;
+- `sessions` : registre des sessions (`sessions::SessionTable`) ;
+- `pending_accepts` : réponses `AcceptSession` en attente de l'hôte ;
 - `routes` : correspondances serial → destination pour router les réponses.
 
 Les serials des messages émis par le routeur proviennent d'un compteur
@@ -65,8 +68,10 @@ messages de serial 0.
 3. Le routeur attribue un nom unique `:{préfixe-guid}.{N}`.
 
 À la déconnexion, le routeur libère les noms détenus (en signalant
-`LostAdvertisedName` aux observateurs), retire les routes et supprime les
-match rules du client.
+`LostAdvertisedName` aux observateurs), détruit les sessions hébergées (en
+signalant `SessionLostWithReason` aux rejoignants), libère ses ports de
+session, le retire des sessions qu'il avait rejointes, retire les routes et
+supprime les match rules du client.
 
 ## Services de bus servis par le routeur
 
@@ -80,6 +85,29 @@ match rules du client.
 | `ListNames` (`as`) | Noms well-known + noms uniques + services du routeur |
 | `NameHasOwner`, `GetNameOwner` | Résolution de noms |
 | `AddMatch` / `RemoveMatch` (`s`) | Match rules évaluées (voir ci-dessous) |
+
+### `org.alljoyn.Bus` (sessions)
+
+| Méthode | Notes |
+| --- | --- |
+| `BindSessionPort` (`qa{sv}` → `uq`) | Lie un port de session (0 = allocation) ; option `multi` = multipoint |
+| `UnbindSessionPort` (`q` → `u`) | Libère le port |
+| `JoinSession` (`sqa{sv}` → `uua{sv}`) | Résout l'hôte, vérifie le port, consulte l'hôte via `AcceptSession` (délai 5 s), alloue l'id de session |
+| `LeaveSession` (`u` → `u`) | Retire le membre ; détruit la session si elle se vide ou si l'hôte part |
+
+Le flux de jonction : le routeur envoie à l'hôte un appel
+`org.alljoyn.Bus.Peer.Session.AcceptSession` (`qusa{sv}`) sur
+`/org/alljoyn/Bus/Peer` ; l'hôte répond `b` (accepté/refusé). En cas
+d'acceptation, le rejoignant reçoit `disposition=1` + id de session et l'hôte
+reçoit le signal `SessionJoined` (`qus`). Refus/silence → disposition 5 ;
+hôte/port inconnu, port non multipoint déjà occupé → disposition 2. Les
+dispositions autres que 1 sont remontées au client sous
+`BusError::JoinSessionFailed` / `BindSessionFailed`.
+
+Un signal portant le champ `SessionId` (code 13) est livré à tous les membres
+de la session sauf l'émetteur, sans évaluation des match rules ; un id
+inconnu est ignoré. La fin d'une session est signalée aux membres restants
+par `org.alljoyn.Bus.SessionLostWithReason` (`uu`) sur `/org/alljoyn/Bus`.
 
 ### `org.alljoyn.Bus`
 
@@ -127,9 +155,9 @@ l'étape 4.
 ## Limites actuelles
 
 - Authentification TCP limitée à `ANONYMOUS`.
-- Pas de sessions : `BindSessionPort`, `JoinSession` et les signaux de session
-  (`Peer.Session`) ne sont pas servis (étape 3). Les signaux de session reçus
-  ne sont pas encore relayés à un groupe de clients.
+- Options de session retransmises à l'hôte mais non négociées (les options
+  rejoignies sont toujours vides) ; `SessionMemberAdded`/`SessionMemberRemoved`
+  ne sont pas émis ; pas de canal de trafic dédié par session.
 - `org.alljoyn.Bus.Ping` n'est pas répondu (étape 4) ; les erreurs
   `UNKNOWN_NAME` / `UNREACHABLE` de la console proviennent d'un routeur de
   référence.
@@ -144,8 +172,9 @@ l'étape 4.
 Le module `tests` de `alljoyn-router/src/lib.rs` exécute des scénarios TCP de
 bout en bout avec le client `alljoyn` : routage d'appels client à client,
 demande/libération/file d'attente de noms, découverte et pertes d'annonces,
-livraison par match rules, retrait de règle et rejeu sessionless. Les
-lancer avec :
+livraison par match rules, retrait de règle, rejeu sessionless, et cycle
+complet des sessions (bind, join accepté/refusé, signaux de session dans les
+deux sens, leave, `SessionLost` à la déconnexion de l'hôte). Les lancer avec :
 
 ```sh
 cargo test -p alljoyn-router

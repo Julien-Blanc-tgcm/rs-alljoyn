@@ -10,7 +10,8 @@ Le projet repose sur [Tokio](https://tokio.rs) et vise en priorité l'interopér
 - **Client asynchrone** (`src/bus.rs`) : connexion TCP, appels de méthodes (avec timeouts optionnels via `*_with_timeout`), découverte de noms annoncés, annonces About (y compris sessionless rejouées), sessions, signaux, proxy d'objets et gestion des erreurs distantes classifiées.
 - **Routeur AllJoyn** (`alljoyn-router`) : routeur TCP en développement
   incrémental (librairie + daemon), avec noms well-known, découverte,
-  match rules et cache/rejeu des signaux sessionless ; voir
+  match rules, cache/rejeu des signaux sessionless et sessions hébergées
+  (bind/join/leave avec acceptation de l'hôte) ; voir
   [`docs/router.md`](docs/router.md).
 - **Services** (`src/service.rs`, `src/service_value.rs`) : enregistrement de services, introspection et conversions entre valeurs Rust et AllJoyn (structs, dictionnaires, variants).
 - **Macros déclaratives** :
@@ -153,9 +154,10 @@ Implémentation incrémentale, en cours de développement :
 
 - L'authentification TCP implémente actuellement le mécanisme `ANONYMOUS` (côté
   client comme côté routeur).
-- Le routeur couvre les noms well-known, la découverte, les match rules et le
-  rejeu sessionless ; les sessions, `org.alljoyn.Bus.Ping` et le relais
-  bus-à-bus restent à implémenter (voir [`docs/router.md`](docs/router.md)).
+- Le routeur couvre les noms well-known, la découverte, les match rules, le
+  rejeu sessionless et les sessions hébergées ; `org.alljoyn.Bus.Ping` et le
+  relais bus-à-bus restent à implémenter
+  (voir [`docs/router.md`](docs/router.md)).
 - `ProxyObject::introspect` renvoie le XML brut ; utiliser `alljoyn-introspection`
   pour l'obtenir en données typées.
 - Les macros de service ne prennent pas encore en charge les signaux ciblés sur

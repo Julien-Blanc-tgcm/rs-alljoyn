@@ -55,6 +55,9 @@ tests et exemples d'utiliser le routeur embarqué sans dépendance supplémentai
   `org.freedesktop.DBus.Error.ServiceUnknown`.
 - **Match rules** : `AddMatch`/`RemoveMatch` sont évaluées (voir ci-dessous).
 - **Signaux sessionless** : mise en cache et rejeu aux nouveaux abonnés.
+- **Sessions** : `BindSessionPort`/`UnbindSessionPort`, `JoinSession` avec
+  acceptation par l'hôte, `LeaveSession`, signaux `SessionJoined`/`SessionLost`
+  et livraison des signaux de session aux membres (voir ci-dessous).
 
 ## Match rules
 
@@ -79,6 +82,40 @@ Sémantique de livraison des signaux :
 reçoit `org.freedesktop.DBus.Error.MatchRuleNotFound`. Les règles sont
 supprimées à la déconnexion du client.
 
+## Sessions
+
+Le cycle complet des sessions hébergées est servi sur
+`org.alljoyn.Bus` (`/org/alljoyn/Bus`) :
+
+1. **`BindSessionPort` (`qa{sv}` → `uq`)** : le port demandé est réservé pour
+   le client (port 0 = allocation automatique) ; l'option `multi` du
+   dictionnaire d'options détermine si la session est multipoint. Conflit de
+   port (même hôte) → disposition 2.
+2. **`JoinSession` (`sqa{sv}` → `uua{sv}`)** : le routeur résout le nom de
+   l'hôte, vérifie le port lié (et la règle multipoint), alloue un id de
+   session, puis demande l'accord de l'hôte via un appel
+   `org.alljoyn.Bus.Peer.Session.AcceptSession` (`qusa{sv}`) avec un délai de
+   5 secondes. Refus ou silence → disposition 5 (`REJECTED`) ; hôte/port
+   inconnu ou port non multipoint déjà occupé → disposition 2. Sinon le
+   rejoignant reçoit `disposition=1` et l'id de session, et l'hôte reçoit le
+   signal `SessionJoined` (`qus`) sur `/org/alljoyn/Bus/Peer`.
+3. **Signaux de session** : un signal portant le champ `SessionId` est livré à
+   tous les membres de la session (hôte + rejoignants), à l'exception de
+   l'émetteur, sans évaluation des match rules. Un id de session inconnu est
+   ignoré.
+4. **`LeaveSession` (`u` → `u`)** : retire le membre ; une session non
+   multipoint vidée de son rejoignant, ou abandonnée par son hôte, est
+   détruite et les membres restants reçoivent
+   `org.alljoyn.Bus.SessionLostWithReason` (`uu`) sur `/org/alljoyn/Bus`.
+5. **Déconnexion** : les sessions hébergées par le client sont détruites (les
+   rejoignants reçoivent `SessionLostWithReason`), ses ports sont libérés et
+   il quitte les sessions qu'il avait rejointes.
+
+Simplifications par rapport au routeur de référence : les options de session
+sont retransmises à l'hôte mais non négociées (les options rejoignies sont
+toujours vides), `SessionMemberAdded`/`SessionMemberRemoved` ne sont pas émis,
+et le trafic de session reste le flux TCP du routeur (pas de canal dédié).
+
 ## Cache sessionless
 
 Les signaux sessionless (annonces `About.Announce` notamment) sont conservés
@@ -99,16 +136,19 @@ malgré tout. Limitations connues :
 cargo test -p alljoyn-router
 ```
 
-Tests unitaires (`names`, `matches`) et tests d'intégration TCP utilisant le
-client `alljoyn` : routage client à client, noms well-known, découverte,
-match rules et rejeu sessionless.
+Tests unitaires (`names`, `matches`, `sessions`) et tests d'intégration TCP
+utilisant le client `alljoyn` : routage client à client, noms well-known,
+découverte, match rules, rejeu sessionless et cycle complet des sessions
+(bind, join accepté/refusé, signaux de session, leave, perte de session à la
+déconnexion de l'hôte).
 
 ## Feuille de route
 
-- Étape 3 : sessions (`BindSessionPort`, `JoinSession`, `Peer.Session`).
 - Étape 4 : endpoints standards (`org.alljoyn.Bus.Ping`).
 - Étape 5 : relais bus-à-bus (le `BusHello` est déjà reconnu).
 - Authentification au-delà d'`ANONYMOUS`.
+- Négociation des options de session et signaux
+  `SessionMemberAdded`/`SessionMemberRemoved`.
 
 ## Licence
 

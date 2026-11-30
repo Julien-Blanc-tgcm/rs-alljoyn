@@ -20,12 +20,15 @@ protocolaire et rester couverts par des tests ciblés.
   et il est réexporté par `alljoyn` pour compatibilité. Servi aujourd'hui :
   noms well-known (sémantique D-Bus complète avec files d'attente),
   découverte (`AdvertiseName`/`FindAdvertisedName` avec rejeu), match rules
-  (`AddMatch`/`RemoveMatch` évaluées contre les signaux non globaux) et cache
+  (`AddMatch`/`RemoveMatch` évaluées contre les signaux non globaux), cache
   sessionless (FIFO de 128 messages rejoué sur `AddMatch` avec
-  `sessionless='t'`). Modules : `lib.rs` (routage), `names.rs` (table de
-  noms), `standard.rs` (services de bus), `matches.rs` (règles). Voir
-  `docs/router.md` et `alljoyn-router/README.md`. Un guide dédié est
-  disponible dans `docs/router.md`.
+  `sessionless='t'`) et sessions hébergées (`BindSessionPort`/`JoinSession`
+  avec `AcceptSession` côté hôte — délai 5 s —, `LeaveSession`, signaux
+  `SessionJoined`/`SessionLostWithReason`, livraison des signaux de session
+  aux membres via le champ `SessionId`). Modules : `lib.rs` (routage),
+  `names.rs` (table de noms), `standard.rs` (services de bus),
+  `matches.rs` (règles), `sessions.rs` (registre de sessions). Guide dédié :
+  `docs/router.md` ; référence du crate : `alljoyn-router/README.md`.
 - `src/bus.rs` : connexion Tokio, appels/réponses, découverte, annonces About,
   sessions, signaux, proxy, gestion des tâches réseau et erreurs distantes.
 - `src/service.rs`, `src/service_value.rs` : enregistrement de services,
@@ -79,6 +82,10 @@ protocolaire et rester couverts par des tests ciblés.
   déconnexion de l'émetteur : une annonce périmée peut être rejouée ; les
   clients vérifient la joignabilité. Les clés `argN` des match rules sont
   ignorées et les signaux rejoués gardent leur serial d'origine.
+- Les sessions du routeur ne négocient pas les options (retransmises à l'hôte,
+  options rejoignies vides) et n'émettent pas
+  `SessionMemberAdded`/`SessionMemberRemoved`. Le champ `SessionId` a le code
+  13 dans les en-têtes.
 
 ## Vérifications
 
