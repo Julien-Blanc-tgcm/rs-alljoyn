@@ -54,6 +54,8 @@ pub enum BusError {
     LeaveSessionFailed(u32),
     BindSessionPortFailed(u32),
     UnbindSessionPortFailed(u32),
+    ServiceNameUnavailable(String),
+    InvalidServiceValue(String),
     Io(std::io::Error),
     Encode(EncodeError),
     Decode(DecodeError),
@@ -108,6 +110,12 @@ impl fmt::Display for BusError {
                     f,
                     "unbinding AllJoyn session port failed with disposition {disposition}"
                 )
+            }
+            Self::ServiceNameUnavailable(name) => {
+                write!(f, "AllJoyn service name {name} is already owned")
+            }
+            Self::InvalidServiceValue(reason) => {
+                write!(f, "invalid Rust value for AllJoyn service: {reason}")
             }
             Self::Io(error) => error.fmt(f),
             Self::Encode(error) => error.fmt(f),
@@ -1522,7 +1530,7 @@ fn bus_method_call(
     }
 }
 
-fn session_options(options: SessionOptions) -> crate::Value {
+pub(crate) fn session_options(options: SessionOptions) -> crate::Value {
     use crate::{SignatureType, Value};
 
     let dictionary_type = SignatureType::DictEntry(
