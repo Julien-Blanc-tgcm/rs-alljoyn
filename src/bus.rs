@@ -38,6 +38,8 @@ pub enum BusError {
     AlreadyStarted,
     NotConnected,
     NotMethodCall,
+    InvalidKeepaliveInterval,
+    KeepaliveAlreadyEnabled,
     InvalidMethodReply(&'static str),
     ConnectionClosed,
     OutboundClosed,
@@ -67,6 +69,10 @@ impl fmt::Display for BusError {
             Self::AlreadyStarted => f.write_str("BusAttachment has already been connected"),
             Self::NotConnected => f.write_str("BusAttachment is not connected"),
             Self::NotMethodCall => f.write_str("call() requires a method-call message"),
+            Self::InvalidKeepaliveInterval => {
+                f.write_str("keepalive interval must be greater than zero")
+            }
+            Self::KeepaliveAlreadyEnabled => f.write_str("keepalive is already enabled"),
             Self::InvalidMethodReply(reason) => write!(f, "cannot reply to method call: {reason}"),
             Self::ConnectionClosed => f.write_str("connection closed before a reply arrived"),
             Self::OutboundClosed => f.write_str("outbound message queue is closed"),
@@ -545,6 +551,7 @@ struct Connection {
     outbound: mpsc::Sender<Vec<u8>>,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
+    keepalive: Option<JoinHandle<()>>,
 }
 
 /// Tokio-backed AllJoyn message endpoint over an already-established byte stream.
@@ -722,7 +729,45 @@ impl BusAttachment {
             outbound,
             reader: reader_task,
             writer: writer_task,
+            keepalive: None,
         });
+        Ok(())
+    }
+
+    /// Enables periodic D-Bus Peer.Ping calls to keep an idle router connection
+    /// alive. The keepalive is disabled by default and stops on disconnect.
+    pub async fn enable_keepalive(&self, interval: std::time::Duration) -> Result<(), BusError> {
+        if interval.is_zero() {
+            return Err(BusError::InvalidKeepaliveInterval);
+        }
+        {
+            let connection = self.connection.lock().await;
+            let Some(connection) = connection.as_ref() else {
+                return Err(self.disconnected_error());
+            };
+            if connection.keepalive.is_some() {
+                return Err(BusError::KeepaliveAlreadyEnabled);
+            }
+        }
+
+        self.ping_router().await?;
+
+        let mut connection = self.connection.lock().await;
+        if !self.is_connected() {
+            return Err(BusError::ConnectionClosed);
+        }
+        let Some(connection) = connection.as_mut() else {
+            return Err(self.disconnected_error());
+        };
+        if connection.keepalive.is_some() {
+            return Err(BusError::KeepaliveAlreadyEnabled);
+        }
+        let inner = Arc::clone(&self.inner);
+        let outbound = connection.outbound.clone();
+        let unique_name = self.unique_name();
+        connection.keepalive = Some(tokio::spawn(async move {
+            keepalive_loop(inner, outbound, unique_name, interval).await;
+        }));
         Ok(())
     }
 
@@ -730,13 +775,19 @@ impl BusAttachment {
         self.inner.state.load(Ordering::Acquire) == STATE_CONNECTED
     }
 
-    /// Returns the reason recorded when the background reader or writer stopped.
+    /// Returns the reason recorded when a background connection task stopped.
     pub fn last_error(&self) -> Option<String> {
         self.inner.last_error.borrow().clone()
     }
 
     pub fn unique_name(&self) -> Option<String> {
         self.router_info().map(|info| info.unique_name)
+    }
+
+    async fn ping_router(&self) -> Result<(), BusError> {
+        let outbound = self.outbound_sender().await?;
+        let unique_name = self.unique_name();
+        ping_router_inner(&self.inner, &outbound, unique_name.as_deref()).await
     }
 
     /// Creates a proxy bound to a bus destination and object path.
@@ -1164,35 +1215,10 @@ impl BusAttachment {
     }
 
     /// Sends a method call and resolves when its matching return or error arrives.
-    pub async fn call(&self, mut message: Message) -> Result<Message, BusError> {
-        if message.message_type != MessageType::MethodCall {
-            return Err(BusError::NotMethodCall);
-        }
+    pub async fn call(&self, message: Message) -> Result<Message, BusError> {
         let outbound = self.outbound_sender().await?;
-        self.set_sender(&mut message);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let (serial, bytes) = {
-            let mut pending = self.inner.pending.lock().await;
-            if !self.is_connected() {
-                return Err(BusError::ConnectionClosed);
-            }
-            let serial = loop {
-                let serial = self.inner.allocate_serial();
-                if !pending.contains_key(&serial) {
-                    break serial;
-                }
-            };
-            message.serial = serial;
-            let bytes = message.encode()?;
-            pending.insert(serial, reply_tx);
-            (serial, bytes)
-        };
-
-        if outbound.send(bytes).await.is_err() {
-            self.inner.pending.lock().await.remove(&serial);
-            return Err(BusError::OutboundClosed);
-        }
-        reply_rx.await.map_err(|_| BusError::ConnectionClosed)?
+        let unique_name = self.unique_name();
+        call_inner(&self.inner, &outbound, unique_name.as_deref(), message).await
     }
 
     /// Requests ownership of a well-known bus name.
@@ -1293,8 +1319,11 @@ impl BusAttachment {
     pub async fn disconnect(&self) {
         self.inner.close(None);
         fail_pending(&self.inner).await;
-        if let Some(connection) = self.connection.lock().await.take() {
+        if let Some(mut connection) = self.connection.lock().await.take() {
             drop(connection.outbound);
+            if let Some(keepalive) = connection.keepalive.take() {
+                let _ = keepalive.await;
+            }
             let _ = connection.reader.await;
             let _ = connection.writer.await;
         }
@@ -1320,24 +1349,8 @@ impl BusAttachment {
     }
 
     fn set_sender(&self, message: &mut Message) {
-        let Some(unique_name) = self.unique_name() else {
-            return;
-        };
-        let sender = HeaderField::Sender(unique_name);
-        if let Some(field) = message
-            .fields
-            .iter_mut()
-            .find(|field| matches!(field, HeaderField::Sender(_)))
-        {
-            *field = sender;
-        } else {
-            let index = message
-                .fields
-                .iter()
-                .position(|field| field.code() > sender.code())
-                .unwrap_or(message.fields.len());
-            message.fields.insert(index, sender);
-        }
+        let unique_name = self.unique_name();
+        insert_sender(message, unique_name.as_deref());
     }
 
     fn discovery_receiver(&self, name_prefix: Option<String>) -> DiscoveryReceiver {
@@ -1347,6 +1360,136 @@ impl BusAttachment {
             name_prefix,
         }
     }
+}
+
+async fn call_inner(
+    inner: &Inner,
+    outbound: &mpsc::Sender<Vec<u8>>,
+    unique_name: Option<&str>,
+    mut message: Message,
+) -> Result<Message, BusError> {
+    if message.message_type != MessageType::MethodCall {
+        return Err(BusError::NotMethodCall);
+    }
+    insert_sender(&mut message, unique_name);
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let (serial, bytes) = {
+        let mut pending = inner.pending.lock().await;
+        if inner.state.load(Ordering::Acquire) != STATE_CONNECTED {
+            return Err(BusError::ConnectionClosed);
+        }
+        let serial = loop {
+            let serial = inner.allocate_serial();
+            if !pending.contains_key(&serial) {
+                break serial;
+            }
+        };
+        message.serial = serial;
+        let bytes = message.encode()?;
+        pending.insert(serial, reply_tx);
+        (serial, bytes)
+    };
+
+    if outbound.send(bytes).await.is_err() {
+        inner.pending.lock().await.remove(&serial);
+        return Err(BusError::OutboundClosed);
+    }
+    reply_rx.await.map_err(|_| BusError::ConnectionClosed)?
+}
+
+fn insert_sender(message: &mut Message, unique_name: Option<&str>) {
+    let Some(unique_name) = unique_name else {
+        return;
+    };
+    let sender = HeaderField::Sender(unique_name.to_owned());
+    if let Some(field) = message
+        .fields
+        .iter_mut()
+        .find(|field| matches!(field, HeaderField::Sender(_)))
+    {
+        *field = sender;
+    } else {
+        let index = message
+            .fields
+            .iter()
+            .position(|field| field.code() > sender.code())
+            .unwrap_or(message.fields.len());
+        message.fields.insert(index, sender);
+    }
+}
+
+async fn keepalive_loop(
+    inner: Arc<Inner>,
+    outbound: mpsc::Sender<Vec<u8>>,
+    unique_name: Option<String>,
+    interval: std::time::Duration,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+    let mut closed = inner.closed.subscribe();
+
+    loop {
+        if *closed.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = ticker.tick() => {
+                if inner.state.load(Ordering::Acquire) != STATE_CONNECTED {
+                    break;
+                }
+                if let Err(error) =
+                    ping_router_inner(&inner, &outbound, unique_name.as_deref()).await
+                {
+                    if inner.state.load(Ordering::Acquire) == STATE_CONNECTED {
+                        inner.close(Some(format!("router keepalive failed: {error}")));
+                        fail_pending(&inner).await;
+                    }
+                    break;
+                }
+            }
+            changed = closed.changed() => {
+                if changed.is_err() || *closed.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn ping_router_inner(
+    inner: &Inner,
+    outbound: &mpsc::Sender<Vec<u8>>,
+    unique_name: Option<&str>,
+) -> Result<(), BusError> {
+    let reply = call_inner(
+        inner,
+        outbound,
+        unique_name,
+        bus_method_call(
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.Peer",
+            "org.freedesktop.DBus",
+            "Ping",
+            "",
+            Vec::new(),
+        ),
+    )
+    .await?;
+    if reply.message_type == MessageType::Error {
+        return Err(remote_error(&reply));
+    }
+    if reply.message_type != MessageType::MethodReturn {
+        return Err(BusError::InvalidRouterReply(
+            "expected a method return from the router ping",
+        ));
+    }
+    if !reply.decode_body()?.is_empty() {
+        return Err(BusError::InvalidRouterReply(
+            "expected an empty response to the router ping",
+        ));
+    }
+    Ok(())
 }
 
 impl Default for BusAttachment {
@@ -2250,6 +2393,68 @@ mod tests {
         server_task.await.unwrap();
         attachment.disconnect().await;
         assert!(!attachment.is_connected());
+    }
+
+    #[tokio::test]
+    async fn keepalive_pings_router_immediately_and_periodically() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let attachment = BusAttachment::new();
+        attachment.connect_stream(client).await.unwrap();
+        assert!(matches!(
+            attachment.enable_keepalive(std::time::Duration::ZERO).await,
+            Err(BusError::InvalidKeepaliveInterval)
+        ));
+
+        let (pings_seen_tx, pings_seen_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let ping = read_message(&mut server).await.unwrap();
+                assert_eq!(
+                    ping.field(2),
+                    Some(&HeaderField::Interface(
+                        "org.freedesktop.DBus.Peer".to_owned()
+                    ))
+                );
+                assert_eq!(ping.field(3), Some(&HeaderField::Member("Ping".to_owned())));
+                assert!(ping.decode_body().unwrap().is_empty());
+
+                let reply = Message {
+                    endian: Endian::Little,
+                    message_type: MessageType::MethodReturn,
+                    flags: 0,
+                    version: 1,
+                    serial: 100,
+                    fields: vec![
+                        HeaderField::ReplySerial(ping.serial),
+                        HeaderField::Signature(String::new()),
+                    ],
+                    body: Vec::new(),
+                };
+                server.write_all(&reply.encode().unwrap()).await.unwrap();
+            }
+            pings_seen_tx.send(()).unwrap();
+            let _ = finish_rx.await;
+        });
+
+        attachment
+            .enable_keepalive(std::time::Duration::from_millis(20))
+            .await
+            .unwrap();
+        assert!(matches!(
+            attachment
+                .enable_keepalive(std::time::Duration::from_millis(20))
+                .await,
+            Err(BusError::KeepaliveAlreadyEnabled)
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(1), pings_seen_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        finish_tx.send(()).unwrap();
+        server_task.await.unwrap();
+        attachment.disconnect().await;
     }
 
     #[tokio::test]

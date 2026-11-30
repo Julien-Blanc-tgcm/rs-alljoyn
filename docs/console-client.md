@@ -17,6 +17,11 @@ Les annonces About étant sessionless, une annonce ancienne peut aussi être
 rejouée ; `inspect` tente la jonction et affiche l'erreur si le service n'est
 plus joignable. Les noms annoncés dont le propriétaire est résolvable sont
 affichés en complément, mais ne sont pas requis pour joindre le sender About.
+La console active le keepalive du `BusAttachment` avec un `Peer.Ping` immédiat,
+puis toutes les 10 secondes. Le keepalive est désactivé par défaut ; les autres
+clients peuvent l'activer avec `bus.enable_keepalive(Duration::from_secs(10))`.
+Si le routeur ferme tout de même la connexion, la console affiche la cause
+rapportée par le transport.
 
 ## Commandes
 

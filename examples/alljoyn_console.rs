@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     error::Error,
     io::{self, Write},
+    time::Duration,
 };
 
 use alljoyn::{
@@ -52,6 +53,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .unwrap_or_else(|| "127.0.0.1:9955".to_owned());
     let bus = BusAttachment::new();
     bus.connect_tcp(address.as_str()).await?;
+    bus.enable_keepalive(Duration::from_secs(10)).await?;
 
     let mut announcements = bus.subscribe_about_announcements();
     bus.who_implements().await?;
@@ -85,7 +87,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let cancel_discovery = bus.cancel_find_advertised_name("").await;
     let cancel_about = bus.cancel_who_implements().await;
     bus.disconnect().await;
-    result?;
+    if let Err(error) = result {
+        if matches!(
+            error.downcast_ref::<BusError>(),
+            Some(BusError::ConnectionClosed)
+        ) {
+            let reason = bus
+                .last_error()
+                .unwrap_or_else(|| "router closed the connection".to_owned());
+            return Err(io::Error::other(format!("AllJoyn connection closed: {reason}")).into());
+        }
+        return Err(error);
+    }
     cancel_discovery?;
     cancel_about?;
     Ok(())
