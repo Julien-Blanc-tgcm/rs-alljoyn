@@ -1,0 +1,14 @@
+[package]
+name = "alljoyn-router"
+version = "0.1.0"
+edition = "2021"
+description = "AllJoyn message router implementation in Rust (library and daemon binary)"
+license = "BSL-1.0"
+
+[dependencies]
+alljoyn-wire = { path = "../alljoyn-wire" }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+alljoyn = { path = ".." }

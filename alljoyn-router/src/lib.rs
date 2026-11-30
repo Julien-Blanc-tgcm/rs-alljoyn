@@ -1,3 +1,10 @@
+//! AllJoyn TCP message router, developed incrementally.
+//!
+//! The current implementation is the former MVP router: TCP authentication
+//! (`ANONYMOUS`), D-Bus/AllJoyn hello exchanges, unique name attribution and
+//! unicast/broadcast message routing. Well-known names, match rules, sessions
+//! and bus-to-bus relaying are planned next.
+
 use std::{
     collections::HashMap,
     fmt, io,
@@ -15,8 +22,8 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::{
-    bus::{is_guid, read_auth_line},
+use alljoyn_wire::{
+    auth::{is_guid, read_auth_line},
     read_message, DecodeError, EncodeError, Endian, HeaderField, Message, MessageType, Value,
 };
 
@@ -544,7 +551,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::{BusAttachment, Endian};
+    use alljoyn::{BusAttachment, Endian};
 
     #[tokio::test]
     async fn two_clients_route_a_method_call_and_reply_over_tcp() {

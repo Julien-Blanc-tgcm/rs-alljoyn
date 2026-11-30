@@ -1,0 +1,9 @@
+[package]
+name = "alljoyn-wire"
+version = "0.1.0"
+edition = "2021"
+description = "AllJoyn wire protocol primitives: message framing, signatures, body encoding and TCP authentication lines"
+license = "BSL-1.0"
+
+[dependencies]
+tokio = { version = "1", features = ["io-util"] }
