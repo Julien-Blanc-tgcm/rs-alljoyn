@@ -557,7 +557,8 @@ struct Connection {
 /// Tokio-backed AllJoyn message endpoint over an already-established byte stream.
 ///
 /// The caller owns transport setup and authentication; this type manages message
-/// framing, request/reply routing and unsolicited incoming messages.
+/// framing, request/reply routing and unsolicited incoming messages. Router
+/// `org.freedesktop.DBus.Peer.Ping` calls are answered by the reader task.
 pub struct BusAttachment {
     inner: Arc<Inner>,
     connection: Mutex<Option<Connection>>,
@@ -723,7 +724,8 @@ impl BusAttachment {
 
         let (reader, writer) = tokio::io::split(stream);
         let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_CAPACITY);
-        let reader_task = tokio::spawn(read_loop(reader, Arc::clone(&self.inner)));
+        let reader_task =
+            tokio::spawn(read_loop(reader, Arc::clone(&self.inner), outbound.clone()));
         let writer_task = tokio::spawn(write_loop(writer, outbound_rx, Arc::clone(&self.inner)));
         *connection = Some(Connection {
             outbound,
@@ -1504,7 +1506,7 @@ impl Drop for BusAttachment {
     }
 }
 
-async fn read_loop<R>(mut reader: R, inner: Arc<Inner>)
+async fn read_loop<R>(mut reader: R, inner: Arc<Inner>, outbound: mpsc::Sender<Vec<u8>>)
 where
     R: AsyncRead + Unpin,
 {
@@ -1524,6 +1526,12 @@ where
             }
         };
         match result {
+            Some(Ok(message)) if is_peer_ping_call(&message) => {
+                if let Err(error) = reply_to_peer_ping(&inner, &outbound, message).await {
+                    inner.close(Some(format!("failed to answer router ping: {error}")));
+                    break;
+                }
+            }
             Some(Ok(message)) => route_message(&inner, message).await,
             Some(Err(error)) => {
                 inner.close(Some(error.to_string()));
@@ -1533,6 +1541,71 @@ where
         }
     }
     fail_pending(&inner).await;
+}
+
+fn is_peer_ping_call(message: &Message) -> bool {
+    message.message_type == MessageType::MethodCall
+        && matches!(
+            message.field(2),
+            Some(HeaderField::Interface(interface))
+                if interface == "org.freedesktop.DBus.Peer"
+        )
+        && matches!(
+            message.field(3),
+            Some(HeaderField::Member(member)) if member == "Ping"
+        )
+}
+
+async fn reply_to_peer_ping(
+    inner: &Inner,
+    outbound: &mpsc::Sender<Vec<u8>>,
+    request: Message,
+) -> Result<(), BusError> {
+    if request.serial == 0 || !request.decode_body()?.is_empty() {
+        return Err(BusError::InvalidRouterReply(
+            "router Peer.Ping must have a nonzero serial and no arguments",
+        ));
+    }
+    let destination = request.fields.iter().find_map(|field| match field {
+        HeaderField::Sender(sender) => Some(sender.clone()),
+        _ => None,
+    });
+    let Some(destination) = destination else {
+        return Err(BusError::InvalidRouterReply(
+            "router Peer.Ping has no sender",
+        ));
+    };
+
+    let mut fields = vec![
+        HeaderField::ReplySerial(request.serial),
+        HeaderField::Destination(destination),
+        HeaderField::Signature(String::new()),
+    ];
+    if let Some(session_id) = request.fields.iter().find_map(|field| match field {
+        HeaderField::SessionId(session_id) => Some(*session_id),
+        _ => None,
+    }) {
+        fields.push(HeaderField::SessionId(session_id));
+    }
+    let unique_name = inner
+        .router_info
+        .borrow()
+        .as_ref()
+        .map(|info| info.unique_name.clone());
+    let mut reply = Message {
+        endian: request.endian,
+        message_type: MessageType::MethodReturn,
+        flags: 0,
+        version: 1,
+        serial: inner.allocate_serial(),
+        fields,
+        body: Vec::new(),
+    };
+    insert_sender(&mut reply, unique_name.as_deref());
+    outbound
+        .send(reply.encode()?)
+        .await
+        .map_err(|_| BusError::OutboundClosed)
 }
 
 async fn write_loop<W>(mut writer: W, mut outbound: mpsc::Receiver<Vec<u8>>, inner: Arc<Inner>)
@@ -2393,6 +2466,55 @@ mod tests {
         server_task.await.unwrap();
         attachment.disconnect().await;
         assert!(!attachment.is_connected());
+    }
+
+    #[tokio::test]
+    async fn automatically_replies_to_router_peer_ping() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let attachment = BusAttachment::new();
+        attachment.connect_stream(client).await.unwrap();
+        attachment.inner.router_info.send_replace(Some(RouterInfo {
+            unique_name: ":client.1".to_owned(),
+            guid: "0123456789abcdef0123456789abcdef".to_owned(),
+            protocol_version: None,
+            name_transfer: None,
+        }));
+
+        let server_task = tokio::spawn(async move {
+            let ping = Message {
+                endian: Endian::Little,
+                message_type: MessageType::MethodCall,
+                flags: 0,
+                version: 1,
+                serial: 77,
+                fields: vec![
+                    HeaderField::Path("/".to_owned()),
+                    HeaderField::Interface("org.freedesktop.DBus.Peer".to_owned()),
+                    HeaderField::Member("Ping".to_owned()),
+                    HeaderField::Sender(":router.1".to_owned()),
+                    HeaderField::Signature(String::new()),
+                ],
+                body: Vec::new(),
+            };
+            server.write_all(&ping.encode().unwrap()).await.unwrap();
+
+            let reply = read_message(&mut server).await.unwrap();
+            assert_eq!(reply.message_type, MessageType::MethodReturn);
+            assert_eq!(reply.field(5), Some(&HeaderField::ReplySerial(77)));
+            assert_eq!(
+                reply.field(6),
+                Some(&HeaderField::Destination(":router.1".to_owned()))
+            );
+            assert_eq!(
+                reply.field(7),
+                Some(&HeaderField::Sender(":client.1".to_owned()))
+            );
+            assert_eq!(reply.field(8), Some(&HeaderField::Signature(String::new())));
+            assert!(reply.decode_body().unwrap().is_empty());
+        });
+
+        server_task.await.unwrap();
+        attachment.disconnect().await;
     }
 
     #[tokio::test]
