@@ -1,9 +1,11 @@
 //! AllJoyn TCP message router, developed incrementally.
 //!
-//! The current implementation is the former MVP router: TCP authentication
-//! (`ANONYMOUS`), D-Bus/AllJoyn hello exchanges, unique name attribution and
-//! unicast/broadcast message routing. Well-known names, match rules, sessions
-//! and bus-to-bus relaying are planned next.
+//! The current implementation covers TCP authentication (`ANONYMOUS`),
+//! D-Bus/AllJoyn hello exchanges, unique name attribution, routing by unique
+//! and well-known name, the standard `org.freedesktop.DBus` and
+//! `org.alljoyn.Bus` name and discovery methods, and sessionless/
+//! global-broadcast signal flooding. Match-rule filtering, sessions and
+//! bus-to-bus relaying are planned next.
 
 use std::{
     collections::HashMap,
@@ -26,6 +28,12 @@ use alljoyn_wire::{
     auth::{is_guid, read_auth_line},
     read_message, DecodeError, EncodeError, Endian, HeaderField, Message, MessageType, Value,
 };
+
+mod names;
+mod standard;
+
+const DBUS_SERVICE: &str = "org.freedesktop.DBus";
+const ALLJOYN_BUS_SERVICE: &str = "org.alljoyn.Bus";
 
 const ALLJOYN_PROTOCOL_VERSION: u32 = 12;
 const MAX_CLIENTS: usize = 1024;
@@ -105,13 +113,17 @@ struct RouterInner {
     next_forward_serial: AtomicU32,
     clients: Mutex<HashMap<String, mpsc::Sender<Message>>>,
     routes: Mutex<HashMap<(String, u32), (String, u32)>>,
+    names: Mutex<names::NameTable>,
     events: broadcast::Sender<RouterEvent>,
 }
 
-/// Minimal AllJoyn TCP router for anonymous clients and unicast message routing.
+/// AllJoyn TCP router for anonymous clients.
 ///
-/// It implements TCP authentication and D-Bus/BusHello exchanges, and routes
-/// method calls, replies, errors and explicitly addressed signals by unique name.
+/// It implements TCP authentication and D-Bus/BusHello exchanges, routes
+/// method calls, replies, errors and explicitly addressed signals by unique or
+/// well-known name, answers the standard `org.freedesktop.DBus` and
+/// `org.alljoyn.Bus` name and discovery methods, and floods sessionless/
+/// global-broadcast signals to every other client.
 pub struct Router {
     listener: TcpListener,
     inner: Arc<RouterInner>,
@@ -134,6 +146,7 @@ impl Router {
                 next_forward_serial: AtomicU32::new(0),
                 clients: Mutex::new(HashMap::new()),
                 routes: Mutex::new(HashMap::new()),
+                names: Mutex::new(names::NameTable::new()),
                 events,
             }),
         })
@@ -241,6 +254,21 @@ where
         .lock()
         .await
         .retain(|(callee, _), (caller, _)| callee != &unique_name && caller != &unique_name);
+    let lost_advertisements = inner.names.lock().await.remove_client(&unique_name);
+    for (name, transport) in lost_advertisements {
+        let finders = inner.names.lock().await.matching_finders(&name);
+        for (finder, prefix) in finders {
+            let signal = standard::discovery_signal(
+                inner.forward_serial(),
+                "LostAdvertisedName",
+                &name,
+                transport,
+                &prefix,
+                &finder,
+            );
+            standard::send_to_client(&inner, &finder, signal).await;
+        }
+    }
     let _ = inner
         .events
         .send(RouterEvent::ClientDisconnected { unique_name });
@@ -437,17 +465,28 @@ async fn route_message(
             let Some(destination) = destination else {
                 return Err(RouterError::InvalidHello("method call has no destination"));
             };
+            if destination == DBUS_SERVICE || destination == ALLJOYN_BUS_SERVICE {
+                standard::dispatch_bus_call(inner, source, message).await;
+                return Ok(());
+            }
+            let Some(owner) = resolve_destination(inner, &destination).await else {
+                if message.flags & 0x01 == 0 {
+                    standard::send_unknown_destination_error(inner, source, &message, &destination)
+                        .await;
+                }
+                return Ok(());
+            };
             let serial = message.serial;
             let no_reply = message.flags & 0x01 != 0;
             let outbound = {
                 let clients = inner.clients.lock().await;
-                clients.get(&destination).cloned()
+                clients.get(&owner).cloned()
             }
             .ok_or_else(|| RouterError::UnknownDestination(destination.clone()))?;
             let forwarded_serial = inner.forward_serial();
             if !no_reply {
                 inner.routes.lock().await.insert(
-                    (destination.clone(), forwarded_serial),
+                    (owner.clone(), forwarded_serial),
                     (source.to_owned(), serial),
                 );
             }
@@ -487,8 +526,10 @@ async fn route_message(
             let outbound = {
                 let clients = inner.clients.lock().await;
                 clients.get(&caller).cloned()
-            }
-            .ok_or_else(|| RouterError::UnknownDestination(caller.clone()))?;
+            };
+            let Some(outbound) = outbound else {
+                return Ok(());
+            };
             set_field(
                 &mut message.fields,
                 HeaderField::ReplySerial(original_serial),
@@ -506,11 +547,16 @@ async fn route_message(
                 _ => None,
             });
             if let Some(destination) = destination {
+                let Some(target) = resolve_destination(inner, &destination).await else {
+                    return Ok(());
+                };
                 let outbound = {
                     let clients = inner.clients.lock().await;
-                    clients.get(&destination).cloned()
-                }
-                .ok_or(RouterError::UnknownDestination(destination))?;
+                    clients.get(&target).cloned()
+                };
+                let Some(outbound) = outbound else {
+                    return Ok(());
+                };
                 set_field(&mut message.fields, HeaderField::Sender(source.to_owned()));
                 outbound
                     .send(message)
@@ -535,6 +581,18 @@ async fn route_message(
     Ok(())
 }
 
+async fn resolve_destination(inner: &Arc<RouterInner>, destination: &str) -> Option<String> {
+    if destination.starts_with(':') {
+        return Some(destination.to_owned());
+    }
+    inner
+        .names
+        .lock()
+        .await
+        .owner(destination)
+        .map(str::to_owned)
+}
+
 fn set_field(fields: &mut Vec<HeaderField>, field: HeaderField) {
     if let Some(existing) = fields
         .iter_mut()
@@ -548,10 +606,50 @@ fn set_field(fields: &mut Vec<HeaderField>, field: HeaderField) {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
     use std::sync::Arc;
 
     use super::*;
-    use alljoyn::{BusAttachment, Endian};
+    use alljoyn::{
+        BusAttachment, BusError, DiscoveryEvent, FindAdvertisedNameReply, ReleaseNameReply,
+        RequestNameReply, REQUEST_NAME_DO_NOT_QUEUE,
+    };
+    use alljoyn_wire::Value;
+
+    async fn start_router() -> (SocketAddr, tokio::task::JoinHandle<Result<(), RouterError>>) {
+        let router = Router::bind("127.0.0.1:0").await.unwrap();
+        let address = router.local_addr().unwrap();
+        let task = tokio::spawn(router.run());
+        (address, task)
+    }
+
+    async fn connect(address: SocketAddr) -> BusAttachment {
+        let bus = BusAttachment::new();
+        bus.connect_tcp(address).await.unwrap();
+        bus
+    }
+
+    async fn call_bus_service(
+        bus: &BusAttachment,
+        member: &str,
+        signature: &str,
+        arguments: &[Value],
+    ) -> Result<Vec<Value>, BusError> {
+        bus.proxy_object("org.alljoyn.Bus", "/org/alljoyn/Bus")
+            .call_method("org.alljoyn.Bus", member, signature, arguments)
+            .await
+    }
+
+    async fn call_dbus_service(
+        bus: &BusAttachment,
+        member: &str,
+        signature: &str,
+        arguments: &[Value],
+    ) -> Result<Vec<Value>, BusError> {
+        bus.proxy_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
+            .call_method("org.freedesktop.DBus", member, signature, arguments)
+            .await
+    }
 
     #[tokio::test]
     async fn two_clients_route_a_method_call_and_reply_over_tcp() {
@@ -610,6 +708,266 @@ mod tests {
 
         caller.disconnect().await;
         callee.disconnect().await;
+        router_task.abort();
+        let _ = router_task.await;
+    }
+
+    #[tokio::test]
+    async fn request_release_and_resolve_well_known_names() {
+        let (address, router_task) = start_router().await;
+        let owner = connect(address).await;
+        let other = connect(address).await;
+
+        assert_eq!(
+            owner.request_name("org.example.Test", 0).await.unwrap(),
+            RequestNameReply::PrimaryOwner
+        );
+        assert_eq!(
+            owner.request_name("org.example.Test", 0).await.unwrap(),
+            RequestNameReply::AlreadyOwner
+        );
+        assert_eq!(
+            other
+                .request_name("org.example.Test", REQUEST_NAME_DO_NOT_QUEUE)
+                .await
+                .unwrap(),
+            RequestNameReply::Exists
+        );
+        assert_eq!(
+            other.request_name("org.example.Test", 0).await.unwrap(),
+            RequestNameReply::InQueue
+        );
+
+        let owner_name = owner.unique_name().unwrap();
+        let resolved = call_dbus_service(
+            &owner,
+            "GetNameOwner",
+            "s",
+            &[Value::String("org.example.Test".to_owned())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved, vec![Value::String(owner_name)]);
+
+        let has_owner = call_dbus_service(
+            &other,
+            "NameHasOwner",
+            "s",
+            &[Value::String("org.example.Test".to_owned())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(has_owner, vec![Value::Boolean(true)]);
+
+        assert_eq!(
+            other.release_name("org.example.Test").await.unwrap(),
+            ReleaseNameReply::NotOwner
+        );
+        assert_eq!(
+            owner.release_name("org.example.Test").await.unwrap(),
+            ReleaseNameReply::Released
+        );
+
+        let promoted = call_dbus_service(
+            &owner,
+            "GetNameOwner",
+            "s",
+            &[Value::String("org.example.Test".to_owned())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(promoted, vec![Value::String(other.unique_name().unwrap())]);
+
+        assert_eq!(
+            other.release_name("org.example.Test").await.unwrap(),
+            ReleaseNameReply::Released
+        );
+
+        let missing = call_dbus_service(
+            &owner,
+            "GetNameOwner",
+            "s",
+            &[Value::String("org.example.Test".to_owned())],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(missing, BusError::RemoteError(remote) if remote.error_name == "org.freedesktop.DBus.Error.NameHasNoOwner")
+        );
+
+        other.disconnect().await;
+        owner.disconnect().await;
+        router_task.abort();
+        let _ = router_task.await;
+    }
+
+    #[tokio::test]
+    async fn queues_flood_and_route_by_well_known_name() {
+        let (address, router_task) = start_router().await;
+        let callee = Arc::new(connect(address).await);
+        let caller = connect(address).await;
+        callee.request_name("org.example.Callee", 0).await.unwrap();
+        let caller_name = caller.unique_name().unwrap();
+
+        let callee_task = {
+            let callee = Arc::clone(&callee);
+            tokio::spawn(async move {
+                let request = callee.receive().await.unwrap();
+                assert_eq!(
+                    request.field(6),
+                    Some(&HeaderField::Destination("org.example.Callee".to_owned()))
+                );
+                assert_eq!(request.field(7), Some(&HeaderField::Sender(caller_name)));
+                let reply = Message {
+                    endian: Endian::Little,
+                    message_type: MessageType::MethodReturn,
+                    flags: 0,
+                    version: 1,
+                    serial: 0,
+                    fields: vec![HeaderField::ReplySerial(request.serial)],
+                    body: Vec::new(),
+                };
+                callee.send(reply).await.unwrap();
+            })
+        };
+
+        let reply = caller
+            .proxy_object("org.example.Callee", "/test")
+            .call_method("org.example.Test", "Ping", "", &[])
+            .await
+            .unwrap();
+        assert!(reply.is_empty());
+        callee_task.await.unwrap();
+
+        caller.disconnect().await;
+        callee.disconnect().await;
+        router_task.abort();
+        let _ = router_task.await;
+    }
+
+    #[tokio::test]
+    async fn discovers_advertised_names_and_reports_losses() {
+        let (address, router_task) = start_router().await;
+        let advertiser = connect(address).await;
+        let finder = connect(address).await;
+
+        advertiser
+            .request_name("org.example.Service", 0)
+            .await
+            .unwrap();
+
+        let (reply, mut discovery) = finder.find_advertised_name("org.example").await.unwrap();
+        assert_eq!(reply, FindAdvertisedNameReply::Success);
+
+        let advertise_reply = call_bus_service(
+            &advertiser,
+            "AdvertiseName",
+            "sq",
+            &[
+                Value::String("org.example.Service".to_owned()),
+                Value::UInt16(0x0100),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(advertise_reply, vec![Value::UInt32(1)]);
+
+        assert_eq!(
+            discovery.recv().await.unwrap(),
+            DiscoveryEvent::FoundAdvertisedName {
+                name: "org.example.Service".to_owned(),
+                transport: 0x0100,
+                name_prefix: "org.example".to_owned(),
+            }
+        );
+
+        let denied = call_bus_service(
+            &finder,
+            "AdvertiseName",
+            "sq",
+            &[
+                Value::String("org.example.Service".to_owned()),
+                Value::UInt16(0x0100),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(denied, BusError::RemoteError(remote) if remote.error_name == "org.freedesktop.DBus.Error.AccessDenied")
+        );
+
+        let cancel_reply = call_bus_service(
+            &advertiser,
+            "CancelAdvertiseName",
+            "sq",
+            &[
+                Value::String("org.example.Service".to_owned()),
+                Value::UInt16(0x0100),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancel_reply, vec![Value::UInt32(1)]);
+
+        assert_eq!(
+            discovery.recv().await.unwrap(),
+            DiscoveryEvent::LostAdvertisedName {
+                name: "org.example.Service".to_owned(),
+                transport: 0x0100,
+                name_prefix: "org.example".to_owned(),
+            }
+        );
+
+        finder.disconnect().await;
+        advertiser.disconnect().await;
+        router_task.abort();
+        let _ = router_task.await;
+    }
+
+    #[tokio::test]
+    async fn reports_lost_advertised_names_on_disconnect() {
+        let (address, router_task) = start_router().await;
+        let advertiser = connect(address).await;
+        let finder = connect(address).await;
+
+        advertiser
+            .request_name("org.example.Service", 0)
+            .await
+            .unwrap();
+        call_bus_service(
+            &advertiser,
+            "AdvertiseName",
+            "sq",
+            &[
+                Value::String("org.example.Service".to_owned()),
+                Value::UInt16(0x0100),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let (reply, mut discovery) = finder.find_advertised_name("org.example").await.unwrap();
+        assert_eq!(reply, FindAdvertisedNameReply::Success);
+        assert_eq!(
+            discovery.recv().await.unwrap(),
+            DiscoveryEvent::FoundAdvertisedName {
+                name: "org.example.Service".to_owned(),
+                transport: 0x0100,
+                name_prefix: "org.example".to_owned(),
+            }
+        );
+
+        advertiser.disconnect().await;
+        assert_eq!(
+            discovery.recv().await.unwrap(),
+            DiscoveryEvent::LostAdvertisedName {
+                name: "org.example.Service".to_owned(),
+                transport: 0x0100,
+                name_prefix: "org.example".to_owned(),
+            }
+        );
+
+        finder.disconnect().await;
         router_task.abort();
         let _ = router_task.await;
     }
