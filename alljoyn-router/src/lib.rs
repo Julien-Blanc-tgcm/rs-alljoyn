@@ -905,6 +905,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ping_reports_presence_reachability_and_unknown_names() {
+        let (address, router_task) = start_router().await;
+        let owner = connect(address).await;
+        let other = connect(address).await;
+        let gone = connect(address).await;
+        let gone_name = gone.unique_name().unwrap();
+        gone.disconnect().await;
+
+        owner.request_name("org.example.Pinged", 0).await.unwrap();
+
+        let arguments = |name: String| vec![Value::String(name), Value::UInt32(1000)];
+        let well_known = call_bus_service(
+            &other,
+            "Ping",
+            "su",
+            &arguments("org.example.Pinged".to_owned()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(well_known, vec![Value::UInt32(1)]);
+
+        let unique = call_bus_service(
+            &other,
+            "Ping",
+            "su",
+            &arguments(owner.unique_name().unwrap()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unique, vec![Value::UInt32(1)]);
+
+        let router_service = call_bus_service(
+            &other,
+            "Ping",
+            "su",
+            &arguments("org.alljoyn.Bus".to_owned()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(router_service, vec![Value::UInt32(1)]);
+
+        let unknown = call_bus_service(
+            &other,
+            "Ping",
+            "su",
+            &arguments("org.example.Nobody".to_owned()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unknown, vec![Value::UInt32(4)]);
+
+        let unreachable = call_bus_service(&other, "Ping", "su", &arguments(gone_name))
+            .await
+            .unwrap();
+        assert_eq!(unreachable, vec![Value::UInt32(6)]);
+
+        owner.disconnect().await;
+        other.disconnect().await;
+        router_task.abort();
+        let _ = router_task.await;
+    }
+
+    #[tokio::test]
     async fn queues_flood_and_route_by_well_known_name() {
         let (address, router_task) = start_router().await;
         let callee = Arc::new(connect(address).await);

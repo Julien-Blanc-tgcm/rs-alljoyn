@@ -22,6 +22,14 @@ const ACCEPT_SESSION_TIMEOUT: Duration = Duration::from_secs(5);
 /// `SessionLost` reason reported to remaining members when a session ends.
 pub(crate) const SESSION_LOST_REASON_SESSION_END: u32 = 1;
 
+/// `org.alljoyn.Bus.Ping` replies: the name resolves to a connected client.
+const PING_REPLY_SUCCESS: u32 = 1;
+/// `org.alljoyn.Bus.Ping` replies: the name is unknown to the router.
+const PING_REPLY_UNKNOWN_NAME: u32 = 4;
+/// `org.alljoyn.Bus.Ping` replies: the name resolves but its owner is no
+/// longer connected to the router.
+const PING_REPLY_UNREACHABLE: u32 = 6;
+
 /// Handles a method call addressed to one of the router's own services and
 /// sends the reply, then any discovery or replayed signals produced as a side
 /// effect, to their destinations.
@@ -463,6 +471,20 @@ async fn build_response(
                 announcements,
             )
         }
+        (ALLJOYN_BUS_SERVICE, "Ping") => {
+            let args = match decode_args(source, request) {
+                Ok(args) => args,
+                Err(response) => return (response, Vec::new()),
+            };
+            let [Value::String(name), Value::UInt32(_timeout)] = args.as_slice() else {
+                return (invalid_args(source, request), Vec::new());
+            };
+            let reply = ping_name(inner, name).await;
+            (
+                method_return(source, request, "u", u32_body(reply)),
+                Vec::new(),
+            )
+        }
         (ALLJOYN_BUS_SERVICE, "CancelFindAdvertisedName") => {
             let args = match decode_args(source, request) {
                 Ok(args) => args,
@@ -491,6 +513,35 @@ async fn build_response(
             ),
             Vec::new(),
         ),
+    }
+}
+
+/// Answers an `org.alljoyn.Bus.Ping` call for a unique or well-known name.
+///
+/// The check is presence-only: a name that resolves to a client still
+/// connected to the router is reported as reachable even if that client
+/// never answers application-level traffic. The timeout argument of the
+/// `su` signature is accepted for wire compatibility but the router answers
+/// immediately from its connection state.
+async fn ping_name(inner: &Arc<RouterInner>, name: &str) -> u32 {
+    if name == DBUS_SERVICE || name == ALLJOYN_BUS_SERVICE {
+        return PING_REPLY_SUCCESS;
+    }
+    let owner = if name.starts_with(':') {
+        Some(name.to_owned())
+    } else {
+        inner.names.lock().await.owner(name).map(str::to_owned)
+    };
+    match owner {
+        None => PING_REPLY_UNKNOWN_NAME,
+        Some(owner) => {
+            let connected = inner.clients.lock().await.contains_key(&owner);
+            if connected {
+                PING_REPLY_SUCCESS
+            } else {
+                PING_REPLY_UNREACHABLE
+            }
+        }
     }
 }
 
