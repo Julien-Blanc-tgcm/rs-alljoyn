@@ -11,10 +11,12 @@ cargo run --example alljoyn_console -- 127.0.0.1:9955
 L'adresse est facultative ; par défaut le client se connecte au routeur sur
 `127.0.0.1:9955`. Les services sans annonce About ne fournissent pas les chemins
 nécessaires à cette découverte et n'apparaîtront donc pas dans la liste.
-Le client associe chaque annonce à un nom annoncé dont le propriétaire est
-encore actif, car le routeur peut rejouer des annonces sessionless anciennes.
-Une application peut toutefois garder son nom tout en ayant déjà libéré son
-port de session ; dans ce cas, `inspect` signale l'échec de jonction.
+La console ajoute les services dès réception de `About.Announce` : certains
+routeurs ne permettent pas de résoudre leurs noms AllJoyn avec `GetNameOwner`.
+Les annonces About étant sessionless, une annonce ancienne peut aussi être
+rejouée ; `inspect` tente la jonction et affiche l'erreur si le service n'est
+plus joignable. Les noms annoncés dont le propriétaire est résolvable sont
+affichés en complément, mais ne sont pas requis pour joindre le sender About.
 
 ## Commandes
 

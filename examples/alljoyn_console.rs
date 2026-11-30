@@ -100,7 +100,6 @@ async fn run_console(
 ) -> Result<(), Box<dyn Error>> {
     let mut name_owners = HashMap::<String, String>::new();
     let mut owner_names = HashMap::<String, HashSet<String>>::new();
-    let mut pending_announcements = Vec::<AboutAnnouncement>::new();
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
@@ -120,18 +119,7 @@ async fn run_console(
             }
             announcement = announcements.recv() => {
                 let announcement = announcement?;
-                if let Some(names) = owner_names.get(&announcement.sender) {
-                    register_service(announcement, names, services);
-                } else if !pending_announcements
-                    .iter()
-                    .any(|pending| pending.sender == announcement.sender)
-                {
-                    println!(
-                        "\nReceived About announcement from {}; waiting for its advertised name.",
-                        announcement.sender
-                    );
-                    pending_announcements.push(announcement);
-                }
+                register_announcement(announcement, &owner_names, services);
             }
             event = discovery.recv() => {
                 match event? {
@@ -147,25 +135,11 @@ async fn run_console(
                                         service.advertised_names.insert(name.clone());
                                     }
                                 }
-                                let mut remaining = Vec::new();
-                                for announcement in pending_announcements.drain(..) {
-                                    if announcement.sender == owner {
-                                        register_service(
-                                            announcement,
-                                            names,
-                                            services,
-                                        );
-                                    } else {
-                                        remaining.push(announcement);
-                                    }
-                                }
-                                pending_announcements = remaining;
                             }
+                            // AllJoyn-advertised names are not always visible to
+                            // the router's D-Bus GetNameOwner implementation.
                             Err(BusError::RemoteError(error))
-                                if error == "org.freedesktop.DBus.Error.NameHasNoOwner" =>
-                            {
-                                println!("\nIgnoring stale advertised name {name}.");
-                            }
+                                if error == "org.freedesktop.DBus.Error.NameHasNoOwner" => {}
                             Err(error) => {
                                 eprintln!("\nCould not resolve advertised name {name}: {error}");
                             }
@@ -186,7 +160,6 @@ async fn run_console(
                             }
                             if owner_no_longer_advertises {
                                 owner_names.remove(&owner);
-                                pending_announcements.retain(|pending| pending.sender != owner);
                             }
                         }
                     }
@@ -250,8 +223,21 @@ fn list_services(services: &[Service]) {
         return;
     }
     for (index, service) in services.iter().enumerate() {
+        let advertised_names = if service.advertised_names.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", advertised as {}",
+                service
+                    .advertised_names
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         println!(
-            "{}. {} (session port {}, {}, advertised as {})",
+            "{}. {} (session port {}, {}{})",
             index + 1,
             service.announcement.sender,
             service.announcement.session_port,
@@ -260,12 +246,7 @@ fn list_services(services: &[Service]) {
             } else {
                 "not joined"
             },
-            service
-                .advertised_names
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
+            advertised_names
         );
         for object in &service.announcement.objects {
             println!("   {}: {}", object.path, object.interfaces.join(", "));
@@ -275,21 +256,23 @@ fn list_services(services: &[Service]) {
 
 async fn inspect_service(bus: &BusAttachment, service: &mut Service) {
     if service.session_id.is_none() {
-        match service_is_active(bus, service).await {
-            Ok(true) => {}
-            Ok(false) => {
-                eprintln!(
-                    "Service {} no longer owns an advertised name; wait for a fresh discovery event.",
-                    service.announcement.sender
-                );
-                return;
-            }
-            Err(error) => {
-                eprintln!(
-                    "Could not verify service {} before joining: {error}",
-                    service.announcement.sender
-                );
-                return;
+        if !service.advertised_names.is_empty() {
+            match service_is_active(bus, service).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    eprintln!(
+                        "Service {} no longer owns an advertised name; wait for a fresh discovery event.",
+                        service.announcement.sender
+                    );
+                    return;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "Could not verify service {} before joining: {error}",
+                        service.announcement.sender
+                    );
+                    return;
+                }
             }
         }
         match bus
@@ -345,6 +328,18 @@ async fn inspect_service(bus: &BusAttachment, service: &mut Service) {
             Err(error) => eprintln!("Introspection failed at {}: {error}", object.path),
         }
     }
+}
+
+fn register_announcement(
+    announcement: AboutAnnouncement,
+    owner_names: &HashMap<String, HashSet<String>>,
+    services: &mut Vec<Service>,
+) {
+    let advertised_names = owner_names
+        .get(&announcement.sender)
+        .cloned()
+        .unwrap_or_default();
+    register_service(announcement, &advertised_names, services);
 }
 
 fn register_service(
@@ -972,6 +967,24 @@ fn signature_to_string(signature: &SignatureType) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registers_about_announcement_without_resolved_bus_name() {
+        let announcement = AboutAnnouncement {
+            sender: ":device.1".to_owned(),
+            version: 1,
+            session_port: 42,
+            objects: Vec::new(),
+        };
+        let mut services = Vec::new();
+
+        register_announcement(announcement, &HashMap::new(), &mut services);
+
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].announcement.sender, ":device.1");
+        assert_eq!(services[0].announcement.session_port, 42);
+        assert!(services[0].advertised_names.is_empty());
+    }
 
     #[test]
     fn parses_method_signatures_from_introspection() {
