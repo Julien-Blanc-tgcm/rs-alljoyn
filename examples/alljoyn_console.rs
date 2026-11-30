@@ -7,7 +7,7 @@ use std::{
 
 use alljoyn::{
     parse_signature, AboutAnnouncement, BusAttachment, BusError, DiscoveryEvent,
-    FindAdvertisedNameReply, SignatureType, Value,
+    FindAdvertisedNameReply, RemoteErrorKind, SignatureType, StandardErrorKind, Value,
 };
 use quick_xml::{
     events::{BytesStart, Event},
@@ -123,7 +123,15 @@ async fn run_console(
             line = lines.next_line() => {
                 match line? {
                     Some(line) => {
-                        if !handle_command(bus, &line, services).await {
+                        if !handle_command(
+                            bus,
+                            &line,
+                            services,
+                            &mut name_owners,
+                            &mut owner_names,
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
@@ -160,20 +168,15 @@ async fn run_console(
                     }
                     DiscoveryEvent::LostAdvertisedName { name, .. } => {
                         println!("\nLost advertised name {name}.");
-                        if let Some(owner) = name_owners.remove(&name) {
-                            let mut owner_no_longer_advertises = false;
-                            if let Some(names) = owner_names.get_mut(&owner) {
-                                names.remove(&name);
-                                owner_no_longer_advertises = names.is_empty();
-                            }
-                            for service in services.iter_mut() {
-                                if service.announcement.sender == owner {
-                                    service.advertised_names.remove(&name);
-                                }
-                            }
-                            if owner_no_longer_advertises {
-                                owner_names.remove(&owner);
-                            }
+                        if let Some(owner) = remove_lost_advertisement(
+                            &name,
+                            &mut name_owners,
+                            &mut owner_names,
+                            services,
+                        ) {
+                            println!(
+                                "\nService {owner} stopped advertising and was removed from the list."
+                            );
                         }
                     }
                 }
@@ -188,7 +191,13 @@ async fn run_console(
     Ok(())
 }
 
-async fn handle_command(bus: &BusAttachment, line: &str, services: &mut [Service]) -> bool {
+async fn handle_command(
+    bus: &BusAttachment,
+    line: &str,
+    services: &mut Vec<Service>,
+    name_owners: &mut HashMap<String, String>,
+    owner_names: &mut HashMap<String, HashSet<String>>,
+) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return true;
@@ -196,7 +205,7 @@ async fn handle_command(bus: &BusAttachment, line: &str, services: &mut [Service
     let mut words = trimmed.split_whitespace();
     match words.next().unwrap_or_default() {
         "help" => print_help(),
-        "list" => list_services(services),
+        "list" => list_services(bus, services, name_owners, owner_names).await,
         "inspect" | "methods" => match words.next().and_then(|index| index.parse::<usize>().ok()) {
             Some(index) if index > 0 && index <= services.len() => {
                 inspect_service(bus, &mut services[index - 1]).await;
@@ -230,9 +239,45 @@ fn print_help() {
     );
 }
 
-fn list_services(services: &[Service]) {
+async fn list_services(
+    bus: &BusAttachment,
+    services: &mut Vec<Service>,
+    name_owners: &mut HashMap<String, String>,
+    owner_names: &mut HashMap<String, HashSet<String>>,
+) {
+    let mut index = 0;
+    while index < services.len() {
+        match service_is_active(bus, &services[index]).await {
+            Ok(true) => index += 1,
+            Ok(false) => {
+                let service = services.remove(index);
+                forget_owner(
+                    &service.announcement.sender,
+                    name_owners,
+                    owner_names,
+                    services,
+                );
+                println!(
+                    "\nService {} is no longer reachable; removed from the list.",
+                    service.announcement.sender
+                );
+            }
+            Err(error) => {
+                eprintln!(
+                    "\nCould not check service {}; keeping it in the list: {error}",
+                    services[index].announcement.sender
+                );
+                index += 1;
+            }
+        }
+    }
+
+    print_services(services);
+}
+
+fn print_services(services: &[Service]) {
     if services.is_empty() {
-        println!("No About announcements received yet.");
+        println!("No active services found.");
         return;
     }
     for (index, service) in services.iter().enumerate() {
@@ -269,23 +314,21 @@ fn list_services(services: &[Service]) {
 
 async fn inspect_service(bus: &BusAttachment, service: &mut Service) {
     if service.session_id.is_none() {
-        if !service.advertised_names.is_empty() {
-            match service_is_active(bus, service).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    eprintln!(
-                        "Service {} no longer owns an advertised name; wait for a fresh discovery event.",
-                        service.announcement.sender
-                    );
-                    return;
-                }
-                Err(error) => {
-                    eprintln!(
-                        "Could not verify service {} before joining: {error}",
-                        service.announcement.sender
-                    );
-                    return;
-                }
+        match service_is_active(bus, service).await {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!(
+                    "Service {} is no longer reachable; wait for a fresh discovery event.",
+                    service.announcement.sender
+                );
+                return;
+            }
+            Err(error) => {
+                eprintln!(
+                    "Could not verify service {} before joining: {error}",
+                    service.announcement.sender
+                );
+                return;
             }
         }
         match bus
@@ -388,17 +431,78 @@ fn register_service(
     });
 }
 
+fn remove_lost_advertisement(
+    name: &str,
+    name_owners: &mut HashMap<String, String>,
+    owner_names: &mut HashMap<String, HashSet<String>>,
+    services: &mut Vec<Service>,
+) -> Option<String> {
+    let owner = name_owners.remove(name)?;
+    for service in services
+        .iter_mut()
+        .filter(|service| service.announcement.sender == owner)
+    {
+        service.advertised_names.remove(name);
+    }
+
+    let owner_still_advertises = owner_names.get_mut(&owner).is_some_and(|names| {
+        names.remove(name);
+        !names.is_empty()
+    });
+    if owner_still_advertises {
+        return None;
+    }
+
+    forget_owner(&owner, name_owners, owner_names, services).then_some(owner)
+}
+
+fn forget_owner(
+    owner: &str,
+    name_owners: &mut HashMap<String, String>,
+    owner_names: &mut HashMap<String, HashSet<String>>,
+    services: &mut Vec<Service>,
+) -> bool {
+    name_owners.retain(|_, name_owner| name_owner != owner);
+    owner_names.remove(owner);
+    let initial_len = services.len();
+    services.retain(|service| service.announcement.sender != owner);
+    services.len() != initial_len
+}
+
 async fn service_is_active(bus: &BusAttachment, service: &Service) -> Result<bool, BusError> {
+    let mut resolved_name_owner = false;
     for advertised_name in &service.advertised_names {
         match get_name_owner(bus, advertised_name).await {
             Ok(owner) if owner == service.announcement.sender => return Ok(true),
-            Ok(_) => {}
-            Err(BusError::RemoteError(error))
-                if error.error_name == "org.freedesktop.DBus.Error.NameHasNoOwner" => {}
+            Ok(_) => resolved_name_owner = true,
+            Err(BusError::RemoteError(_)) => {}
             Err(error) => return Err(error),
         }
     }
-    Ok(false)
+    if resolved_name_owner {
+        return Ok(false);
+    }
+
+    let proxy = bus.proxy_object(&service.announcement.sender, "/");
+    let ping = proxy.call_method("org.freedesktop.DBus.Peer", "Ping", "", &[]);
+    match ping.await {
+        Ok(values) if values.is_empty() => Ok(true),
+        Ok(_) => Err(BusError::InvalidRouterReply(
+            "Peer.Ping returned an unexpected reply",
+        )),
+        Err(BusError::RemoteError(error))
+            if matches!(
+                error.kind,
+                RemoteErrorKind::Standard(
+                    StandardErrorKind::NameHasNoOwner | StandardErrorKind::ServiceUnknown
+                )
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(BusError::RemoteError(_)) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 async fn get_name_owner(bus: &BusAttachment, name: &str) -> Result<String, BusError> {
@@ -980,6 +1084,24 @@ fn signature_to_string(signature: &SignatureType) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    fn service(sender: &str, advertised_names: &[&str]) -> Service {
+        Service {
+            announcement: AboutAnnouncement {
+                sender: sender.to_owned(),
+                version: 1,
+                session_port: 42,
+                objects: Vec::new(),
+            },
+            advertised_names: advertised_names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            session_id: None,
+            objects: Vec::new(),
+        }
+    }
 
     #[test]
     fn registers_about_announcement_without_resolved_bus_name() {
@@ -997,6 +1119,93 @@ mod tests {
         assert_eq!(services[0].announcement.sender, ":device.1");
         assert_eq!(services[0].announcement.session_port, 42);
         assert!(services[0].advertised_names.is_empty());
+    }
+
+    #[test]
+    fn removes_a_service_only_after_its_last_advertised_name_is_lost() {
+        let sender = ":device.1";
+        let first = "org.example.First";
+        let second = "org.example.Second";
+        let mut services = vec![service(sender, &[first, second])];
+        let mut name_owners = HashMap::from([
+            (first.to_owned(), sender.to_owned()),
+            (second.to_owned(), sender.to_owned()),
+        ]);
+        let mut owner_names = HashMap::from([(
+            sender.to_owned(),
+            HashSet::from([first.to_owned(), second.to_owned()]),
+        )]);
+
+        assert_eq!(
+            remove_lost_advertisement(first, &mut name_owners, &mut owner_names, &mut services),
+            None
+        );
+        assert_eq!(services.len(), 1);
+        assert_eq!(
+            services[0].advertised_names,
+            HashSet::from([second.to_owned()])
+        );
+
+        assert_eq!(
+            remove_lost_advertisement(second, &mut name_owners, &mut owner_names, &mut services),
+            Some(sender.to_owned())
+        );
+        assert!(services.is_empty());
+        assert!(owner_names.is_empty());
+    }
+
+    #[tokio::test]
+    async fn detects_disappeared_services_with_peer_ping() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let bus = BusAttachment::new();
+        bus.connect_stream(client).await.unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let request = alljoyn::read_message(&mut server).await.unwrap();
+            assert_eq!(
+                request.field(2),
+                Some(&alljoyn::HeaderField::Interface(
+                    "org.freedesktop.DBus.Peer".to_owned()
+                ))
+            );
+            assert_eq!(
+                request.field(3),
+                Some(&alljoyn::HeaderField::Member("Ping".to_owned()))
+            );
+            let reply = alljoyn::Message {
+                endian: alljoyn::Endian::Little,
+                message_type: alljoyn::MessageType::Error,
+                flags: 0,
+                version: 1,
+                serial: request.serial + 1,
+                fields: vec![
+                    alljoyn::HeaderField::ErrorName(
+                        "org.freedesktop.DBus.Error.NameHasNoOwner".to_owned(),
+                    ),
+                    alljoyn::HeaderField::ReplySerial(request.serial),
+                    alljoyn::HeaderField::Signature("s".to_owned()),
+                ],
+                body: alljoyn::encode_body(
+                    alljoyn::Endian::Little,
+                    "s",
+                    &[Value::String("name no longer exists".to_owned())],
+                )
+                .unwrap(),
+            };
+            server.write_all(&reply.encode().unwrap()).await.unwrap();
+        });
+
+        let mut services = vec![service(":gone.1", &[])];
+        list_services(
+            &bus,
+            &mut services,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .await;
+        assert!(services.is_empty());
+        server_task.await.unwrap();
+        bus.disconnect().await;
     }
 
     #[test]

@@ -4,23 +4,25 @@
 
 Ce workspace développe une réimplémentation incrémentale d'AllJoyn en Rust et
 Tokio. La priorité est l'interopérabilité avec un routeur AllJoyn de référence,
-avec un client, un routeur MVP, des primitives de service et une API déclarative
-de service. Les changements doivent préserver la compatibilité protocolaire et
-rester couverts par des tests ciblés.
+avec un client asynchrone, un routeur MVP, des primitives de service et une API
+déclarative de service. Les changements doivent préserver la compatibilité
+protocolaire et rester couverts par des tests ciblés.
 
 ## Structure
 
 - `src/parser.rs`, `src/message.rs`, `src/body.rs` et `src/encoder.rs` :
   framing des messages, en-têtes, signatures et valeurs wire.
 - `src/bus.rs` : connexion Tokio, appels/réponses, découverte, annonces About,
-  sessions, signaux, proxy et gestion des tâches réseau.
+  sessions, signaux, proxy, gestion des tâches réseau et erreurs distantes.
 - `src/router.rs` : routeur MVP utilisé notamment pour les tests locaux.
 - `src/service.rs`, `src/service_value.rs` : enregistrement de services,
-  introspection et conversions entre valeurs Rust et AllJoyn.
+  introspection et conversions entre valeurs Rust et AllJoyn, y compris les
+  structs, dictionnaires et variants.
 - `alljoyn-macros/` : crate procédural `alljoyn-macros`, réexporté par `alljoyn`.
 - `examples/` : console cliente, découverte/introspection et exemples de
   services bas niveau ou déclaratifs.
-- `docs/` : guides d'utilisation en français.
+- `docs/` : guides en français pour la console, les appels distants et les
+  services bas niveau ou déclaratifs.
 - `tests/router_live.rs` : tests d'intégration nécessitant un routeur réel sur
   `127.0.0.1:9955`.
 
@@ -35,11 +37,18 @@ rester couverts par des tests ciblés.
 - Le keepalive sortant est optionnel et désactivé par défaut ; un client peut
   l'activer avec `BusAttachment::enable_keepalive(Duration)`.
 - Les annonces About peuvent être sessionless et rejouées. La console les
-  affiche dès réception ; la jonction confirme ensuite que le service est
-  joignable.
+  associe au nom unique du service. Elle traite `LostAdvertisedName` et vérifie
+  la joignabilité avant de lister ou rejoindre un service.
 - Les macros de service constituent une première version : consulter
-  `docs/service-macros.md` pour la syntaxe et les types pris en charge avant
-  d'étendre leur génération.
+  `docs/service-macros.md` pour les types pris en charge et les restrictions
+  avant d'étendre leur génération. Les tuples de retour représentent plusieurs
+  arguments de sortie ; `AllJoynValue` représente un struct AllJoyn unique.
+- Les noms des arguments d'introspection proviennent des identifiants Rust ou
+  de `#[alljoyn_arg(name = "...")]` ; les sorties peuvent être nommées avec
+  `out_names`.
+- Les erreurs distantes conservent leur nom et leur texte d'origine. Les
+  erreurs standard D-Bus et les erreurs AllJoyn connues sont classifiées sans
+  perdre les détails reçus du pair.
 - Les tests de `tests/router_live.rs` sont ignorés par défaut car ils nécessitent
   un routeur externe.
 
@@ -73,5 +82,9 @@ cargo run --example macro_service -- 127.0.0.1:9955
 - L'authentification TCP implémente actuellement le mécanisme `ANONYMOUS`.
 - `ProxyObject::introspect` renvoie le XML brut ; le parseur orienté console
   n'est pas encore une API générale d'introspection typée.
-- Les macros de service couvrent les types décrits dans leur guide ; les
-  dictionnaires, variants et structs Rust composés restent à étendre.
+- Les macros ne prennent pas encore en charge les signaux ciblés sur une
+  session ni le dispatch concurrent/mutable ; voir leur guide pour les autres
+  contraintes.
+- La console vérifie les services séquentiellement avec `Peer.Ping` lorsqu'elle
+  ne peut pas résoudre leur nom annoncé. Un pair silencieux qui ne répond ni au
+  ping ni par une erreur peut retarder la commande `list`.
