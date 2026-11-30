@@ -85,6 +85,15 @@ cargo run --example discover_and_introspect -- 127.0.0.1:9955
 cargo run --example macro_service -- 127.0.0.1:9955
 ```
 
+## Commits
+
+Ne jamais créer de commit automatiquement, même après avoir terminé et vérifié
+une modification. Attendre une demande explicite de l'utilisateur.
+
+À la fin de chaque intervention qui laisse des changements non commités,
+rappeler clairement dans la réponse finale que les modifications ne sont pas
+committées, afin que l'utilisateur puisse demander le commit s'il le souhaite.
+
 ## Limites connues
 
 - L'authentification TCP implémente actuellement le mécanisme `ANONYMOUS`.
