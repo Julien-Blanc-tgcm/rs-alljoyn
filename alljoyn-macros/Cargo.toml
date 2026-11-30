@@ -3,7 +3,7 @@ name = "alljoyn-macros"
 version = "0.1.0"
 edition = "2021"
 description = "Procedural macros for AllJoyn service implementations"
-license = "Apache-2.0"
+license = "BSL-1.0"
 
 [lib]
 proc-macro = true

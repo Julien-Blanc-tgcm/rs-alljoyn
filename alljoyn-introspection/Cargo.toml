@@ -3,7 +3,7 @@ name = "alljoyn-introspection"
 version = "0.1.0"
 edition = "2021"
 description = "Typed parser for D-Bus and AllJoyn introspection XML"
-license = "Apache-2.0"
+license = "BSL-1.0"
 
 [dependencies]
 quick-xml = "0.37"
