@@ -37,6 +37,7 @@ mod sessions;
 mod standard;
 
 const DBUS_SERVICE: &str = "org.freedesktop.DBus";
+const DBUS_PEER_SERVICE: &str = "org.freedesktop.DBus.Peer";
 const ALLJOYN_BUS_SERVICE: &str = "org.alljoyn.Bus";
 
 const SIGNAL_FLAG_SESSIONLESS: u8 = 0x10;
@@ -900,6 +901,35 @@ mod tests {
 
         other.disconnect().await;
         owner.disconnect().await;
+        router_task.abort();
+        let _ = router_task.await;
+    }
+
+    #[tokio::test]
+    async fn answers_the_standard_peer_interface_used_by_keepalives() {
+        let router = Router::bind("127.0.0.1:0").await.unwrap();
+        let address = router.local_addr().unwrap();
+        let guid = router.global_guid().to_owned();
+        let router_task = tokio::spawn(router.run());
+        let bus = connect(address).await;
+
+        bus.enable_keepalive(Duration::from_secs(10)).await.unwrap();
+
+        let ping = bus
+            .proxy_object(DBUS_SERVICE, "/org/freedesktop/DBus")
+            .call_method(DBUS_PEER_SERVICE, "Ping", "", &[])
+            .await
+            .unwrap();
+        assert!(ping.is_empty());
+
+        let machine_id = bus
+            .proxy_object(DBUS_SERVICE, "/org/freedesktop/DBus")
+            .call_method(DBUS_PEER_SERVICE, "GetMachineId", "", &[])
+            .await
+            .unwrap();
+        assert_eq!(machine_id, vec![Value::String(guid)]);
+
+        bus.disconnect().await;
         router_task.abort();
         let _ = router_task.await;
     }

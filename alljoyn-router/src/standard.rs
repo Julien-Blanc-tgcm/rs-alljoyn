@@ -14,7 +14,7 @@ use crate::names::{
     is_valid_well_known_name, AdvertiseOutcome, CANCEL_FIND_FAILED, FIND_ALREADY_DISCOVERING,
     FIND_SUCCESS, RELEASE_NOT_OWNER,
 };
-use crate::{RouterInner, ALLJOYN_BUS_SERVICE, DBUS_SERVICE};
+use crate::{RouterInner, ALLJOYN_BUS_SERVICE, DBUS_PEER_SERVICE, DBUS_SERVICE};
 
 /// How long the router waits for the host's `AcceptSession` answer before
 /// rejecting the join.
@@ -504,6 +504,11 @@ async fn build_response(
                 Vec::new(),
             )
         }
+        (DBUS_PEER_SERVICE, "Ping") => (method_return(source, request, "", Vec::new()), Vec::new()),
+        (DBUS_PEER_SERVICE, "GetMachineId") => (
+            method_return(source, request, "s", string_body(&inner.guid)),
+            Vec::new(),
+        ),
         _ => (
             error_reply(
                 source,
