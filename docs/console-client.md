@@ -31,6 +31,9 @@ rapportée par le transport.
   liste les méthodes avec leurs signatures.
 - `call <numéro> <chemin> <interface.méthode> [arguments JSON]` appelle une
   méthode. Les arguments sont un tableau JSON dans l'ordre de la signature.
+- `monitor <numéro> <interface>` rejoint la session si nécessaire et affiche
+  les signaux de cette interface émis par le service choisi.
+- `unmonitor <numéro> <interface>` arrête ce suivi.
 - `help` affiche l'aide et `quit` ou `exit` termine le programme.
 
 Exemple avec `expose_service` :
@@ -43,11 +46,18 @@ alljoyn> inspect 1
 Methods at /org/example/Service:
   org.freedesktop.DBus.Introspectable.Introspect() -> s
   org.example.Service.Echo(s) -> s
+alljoyn> monitor 1 org.example.Service
+Monitoring org.example.Service on service :service.1 (number 1).
+[signal] :service.1 /org/example/Service org.example.Service.StatusChanged (u) [1]
 alljoyn> call 1 /org/example/Service org.example.Service.Echo ["hello"]
 [
   "hello"
 ]
 ```
+
+Le moniteur couvre tous les membres signal de l'interface émis par le service,
+sur tous leurs chemins d'objet. Les arguments sont décodés selon la signature
+du signal ; `unmonitor` retire la règle correspondante auprès du routeur.
 
 Les méthodes sans arguments peuvent être appelées sans tableau ou avec `[]`.
 Les résultats sont toujours affichés comme un tableau JSON, y compris les

@@ -7,7 +7,8 @@ use std::{
 
 use alljoyn::{
     parse_signature, AboutAnnouncement, BusAttachment, BusError, DiscoveryEvent,
-    FindAdvertisedNameReply, RemoteErrorKind, SignatureType, StandardErrorKind, Value,
+    FindAdvertisedNameReply, HeaderField, Message, MessageType, RemoteErrorKind, SignatureType,
+    StandardErrorKind, Value,
 };
 use quick_xml::{
     events::{BytesStart, Event},
@@ -17,12 +18,20 @@ use serde_json::{json, Map, Number, Value as JsonValue};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const SERVICE_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+const SIGNAL_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
+const SERVICE_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Service {
     announcement: AboutAnnouncement,
     advertised_names: HashSet<String>,
     session_id: Option<u32>,
     objects: Vec<RemoteObject>,
+}
+
+struct SignalMonitor {
+    sender: String,
+    interface: String,
+    match_rule: String,
 }
 
 struct RemoteObject {
@@ -115,6 +124,8 @@ async fn run_console(
 ) -> Result<(), Box<dyn Error>> {
     let mut name_owners = HashMap::<String, String>::new();
     let mut owner_names = HashMap::<String, HashSet<String>>::new();
+    let mut monitors = Vec::<SignalMonitor>::new();
+    let mut incoming = bus.subscribe();
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
@@ -131,6 +142,7 @@ async fn run_console(
                             services,
                             &mut name_owners,
                             &mut owner_names,
+                            &mut monitors,
                         )
                         .await
                         {
@@ -176,10 +188,22 @@ async fn run_console(
                             &mut owner_names,
                             services,
                         ) {
+                            remove_monitors_for_owner(bus, &owner, &mut monitors).await;
                             println!(
                                 "\nService {owner} stopped advertising and was removed from the list."
                             );
                         }
+                    }
+                }
+            }
+            message = incoming.recv() => {
+                match message {
+                    Ok(message) => trace_monitored_signal(&monitors, &message),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
+                        eprintln!("\nMissed {count} bus messages while monitoring signals.");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Err(BusError::IncomingClosed.into());
                     }
                 }
             }
@@ -190,6 +214,7 @@ async fn run_console(
             }
         }
     }
+    remove_all_monitors(bus, &mut monitors).await;
     Ok(())
 }
 
@@ -199,6 +224,7 @@ async fn handle_command(
     services: &mut Vec<Service>,
     name_owners: &mut HashMap<String, String>,
     owner_names: &mut HashMap<String, HashSet<String>>,
+    monitors: &mut Vec<SignalMonitor>,
 ) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -207,7 +233,10 @@ async fn handle_command(
     let mut words = trimmed.split_whitespace();
     match words.next().unwrap_or_default() {
         "help" => print_help(),
-        "list" => list_services(bus, services, name_owners, owner_names).await,
+        "list" => {
+            list_services(bus, services, name_owners, owner_names).await;
+            remove_monitors_for_missing_services(bus, services, monitors).await;
+        }
         "inspect" | "methods" => match words.next().and_then(|index| index.parse::<usize>().ok()) {
             Some(index) if index > 0 && index <= services.len() => {
                 inspect_service(bus, &mut services[index - 1]).await;
@@ -219,10 +248,306 @@ async fn handle_command(
                 eprintln!("Call failed: {error}");
             }
         }
+        "monitor" => {
+            let service_index = words.next().and_then(|index| index.parse::<usize>().ok());
+            let interface = words.next();
+            if let (Some(index), Some(interface)) = (service_index, interface) {
+                if words.next().is_some() {
+                    eprintln!("Usage: monitor <service-number> <interface>");
+                } else if index == 0 || index > services.len() {
+                    eprintln!("No service with number {index}.");
+                } else if let Err(error) =
+                    start_monitor(bus, &mut services[index - 1], index, interface, monitors).await
+                {
+                    eprintln!("Could not start signal monitor: {error}");
+                }
+            } else {
+                eprintln!("Usage: monitor <service-number> <interface>");
+            }
+        }
+        "unmonitor" => {
+            let service_index = words.next().and_then(|index| index.parse::<usize>().ok());
+            let interface = words.next();
+            if let (Some(index), Some(interface)) = (service_index, interface) {
+                if words.next().is_some() {
+                    eprintln!("Usage: unmonitor <service-number> <interface>");
+                } else if index == 0 || index > services.len() {
+                    eprintln!("No service with number {index}.");
+                } else {
+                    stop_monitor(
+                        bus,
+                        &services[index - 1].announcement.sender,
+                        interface,
+                        monitors,
+                    )
+                    .await;
+                }
+            } else {
+                eprintln!("Usage: unmonitor <service-number> <interface>");
+            }
+        }
         "quit" | "exit" => return false,
         command => eprintln!("Unknown command {command:?}. Type 'help' for help."),
     }
     true
+}
+
+async fn start_monitor(
+    bus: &BusAttachment,
+    service: &mut Service,
+    service_index: usize,
+    interface: &str,
+    monitors: &mut Vec<SignalMonitor>,
+) -> Result<(), BusError> {
+    let match_rule = signal_match_rule(&service.announcement.sender, interface)?;
+    if !service
+        .announcement
+        .objects
+        .iter()
+        .any(|object| object.interfaces.iter().any(|name| name == interface))
+    {
+        return Err(BusError::InvalidSignalSubscription(
+            "service does not announce this interface",
+        ));
+    }
+
+    if monitors.iter().any(|monitor| {
+        monitor.sender == service.announcement.sender && monitor.interface == interface
+    }) {
+        println!(
+            "Already monitoring {interface} on service {}.",
+            service.announcement.sender
+        );
+        return Ok(());
+    }
+
+    if !service_is_active(bus, service).await? {
+        return Err(BusError::InvalidRouterReply(
+            "service is no longer reachable",
+        ));
+    }
+
+    set_signal_match(bus, &match_rule, true).await?;
+    monitors.push(SignalMonitor {
+        sender: service.announcement.sender.clone(),
+        interface: interface.to_owned(),
+        match_rule: match_rule.clone(),
+    });
+
+    if service.session_id.is_none() {
+        let join_result = tokio::time::timeout(
+            SERVICE_JOIN_TIMEOUT,
+            bus.join_session(
+                &service.announcement.sender,
+                service.announcement.session_port,
+            ),
+        )
+        .await
+        .map_err(|_| BusError::Timeout)
+        .and_then(|result| result);
+        match join_result {
+            Ok(session_id) => service.session_id = Some(session_id),
+            Err(error) => {
+                monitors.pop();
+                if let Err(cleanup_error) = set_signal_match(bus, &match_rule, false).await {
+                    eprintln!("Could not remove failed signal match: {cleanup_error}");
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    println!(
+        "Monitoring {interface} on service {} (number {service_index}).",
+        service.announcement.sender
+    );
+    Ok(())
+}
+
+async fn stop_monitor(
+    bus: &BusAttachment,
+    sender: &str,
+    interface: &str,
+    monitors: &mut Vec<SignalMonitor>,
+) {
+    let Some(index) = monitors
+        .iter()
+        .position(|monitor| monitor.sender == sender && monitor.interface == interface)
+    else {
+        eprintln!("No monitor for {interface} on service {sender}.");
+        return;
+    };
+    let monitor = monitors.remove(index);
+    match set_signal_match(bus, &monitor.match_rule, false).await {
+        Ok(()) => println!("Stopped monitoring {interface} on service {sender}."),
+        Err(error) => eprintln!(
+            "Stopped local monitoring for {interface} on {sender}, but could not remove the router match: {error}"
+        ),
+    }
+}
+
+async fn remove_monitors_for_owner(
+    bus: &BusAttachment,
+    owner: &str,
+    monitors: &mut Vec<SignalMonitor>,
+) {
+    let mut index = 0;
+    while index < monitors.len() {
+        if monitors[index].sender != owner {
+            index += 1;
+            continue;
+        }
+        let monitor = monitors.remove(index);
+        if let Err(error) = set_signal_match(bus, &monitor.match_rule, false).await {
+            eprintln!(
+                "Could not remove signal match for {} on {owner}: {error}",
+                monitor.interface
+            );
+        }
+    }
+}
+
+async fn remove_monitors_for_missing_services(
+    bus: &BusAttachment,
+    services: &[Service],
+    monitors: &mut Vec<SignalMonitor>,
+) {
+    let mut index = 0;
+    while index < monitors.len() {
+        if services
+            .iter()
+            .any(|service| service.announcement.sender == monitors[index].sender)
+        {
+            index += 1;
+            continue;
+        }
+        let monitor = monitors.remove(index);
+        if let Err(error) = set_signal_match(bus, &monitor.match_rule, false).await {
+            eprintln!(
+                "Could not remove signal match for {} on {}: {error}",
+                monitor.interface, monitor.sender
+            );
+        }
+    }
+}
+
+async fn remove_all_monitors(bus: &BusAttachment, monitors: &mut Vec<SignalMonitor>) {
+    while let Some(monitor) = monitors.pop() {
+        if let Err(error) = set_signal_match(bus, &monitor.match_rule, false).await {
+            eprintln!(
+                "Could not remove signal match for {} on {}: {error}",
+                monitor.interface, monitor.sender
+            );
+        }
+    }
+}
+
+async fn set_signal_match(
+    bus: &BusAttachment,
+    match_rule: &str,
+    add: bool,
+) -> Result<(), BusError> {
+    let member = if add { "AddMatch" } else { "RemoveMatch" };
+    let values = bus
+        .proxy_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
+        .call_method_with_timeout(
+            "org.freedesktop.DBus",
+            member,
+            "s",
+            &[Value::String(match_rule.to_owned())],
+            SIGNAL_MATCH_TIMEOUT,
+        )
+        .await?;
+    if !values.is_empty() {
+        return Err(BusError::InvalidRouterReply(
+            "signal match operation returned unexpected values",
+        ));
+    }
+    Ok(())
+}
+
+fn signal_match_rule(sender: &str, interface: &str) -> Result<String, BusError> {
+    if !is_valid_interface_name(interface) {
+        return Err(BusError::InvalidSignalSubscription(
+            "invalid interface name",
+        ));
+    }
+    let valid_sender = sender.strip_prefix(':').is_some_and(|name| {
+        !name.is_empty()
+            && name.split('.').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            })
+    });
+    if !valid_sender {
+        return Err(BusError::InvalidSignalSubscription(
+            "invalid unique sender name",
+        ));
+    }
+    Ok(format!(
+        "type='signal',interface='{interface}',sender='{sender}'"
+    ))
+}
+
+fn is_valid_interface_name(name: &str) -> bool {
+    let parts: Vec<_> = name.split('.').collect();
+    parts.len() >= 2
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().enumerate().all(|(index, byte)| {
+                    if index == 0 {
+                        byte.is_ascii_alphabetic() || byte == b'_'
+                    } else {
+                        byte.is_ascii_alphanumeric() || byte == b'_'
+                    }
+                })
+        })
+}
+
+fn trace_monitored_signal(monitors: &[SignalMonitor], message: &Message) {
+    if message.message_type != MessageType::Signal {
+        return;
+    }
+    let Some(HeaderField::Sender(sender)) = message.field(7) else {
+        return;
+    };
+    let Some(HeaderField::Path(path)) = message.field(1) else {
+        return;
+    };
+    let Some(HeaderField::Interface(interface)) = message.field(2) else {
+        return;
+    };
+    let Some(HeaderField::Member(member)) = message.field(3) else {
+        return;
+    };
+    let signature = match message.field(8) {
+        Some(HeaderField::Signature(signature)) => signature.as_str(),
+        _ => "",
+    };
+
+    if !monitors
+        .iter()
+        .any(|monitor| signal_matches_monitor(monitor, message))
+    {
+        return;
+    }
+
+    match message.decode_body() {
+        Ok(arguments) => println!(
+            "\n[signal] {sender} {path} {interface}.{member} ({signature}) {arguments:?}"
+        ),
+        Err(error) => eprintln!(
+            "\n[signal] {sender} {path} {interface}.{member} ({signature}); body decode failed: {error}"
+        ),
+    }
+}
+
+fn signal_matches_monitor(monitor: &SignalMonitor, message: &Message) -> bool {
+    message.message_type == MessageType::Signal
+        && matches!(message.field(7), Some(HeaderField::Sender(sender)) if sender == &monitor.sender)
+        && matches!(message.field(2), Some(HeaderField::Interface(interface)) if interface == &monitor.interface)
 }
 
 fn print_help() {
@@ -231,13 +556,16 @@ fn print_help() {
          list\n\
          inspect <service-number>\n\
          call <service-number> <object-path> <interface.method> [JSON-argument-array]\n\
+         monitor <service-number> <interface>\n\
+         unmonitor <service-number> <interface>\n\
          help\n\
          quit"
     );
     println!(
         "Examples:\n\
          inspect 1\n\
-         call 1 /org/example/Service org.example.Service.Echo [\"hello\"]"
+         call 1 /org/example/Service org.example.Service.Echo [\"hello\"]\n\
+         monitor 1 org.example.Service"
     );
 }
 
@@ -1111,6 +1439,173 @@ mod tests {
             session_id: None,
             objects: Vec::new(),
         }
+    }
+
+    fn method_return_for(request: &Message, signature: &str, values: &[Value]) -> Message {
+        Message {
+            endian: alljoyn::Endian::Little,
+            message_type: MessageType::MethodReturn,
+            flags: 0,
+            version: 1,
+            serial: request.serial + 100,
+            fields: vec![
+                HeaderField::ReplySerial(request.serial),
+                HeaderField::Signature(signature.to_owned()),
+            ],
+            body: alljoyn::encode_body(alljoyn::Endian::Little, signature, values).unwrap(),
+        }
+    }
+
+    #[test]
+    fn signal_monitor_rules_are_scoped_and_reject_match_rule_injection() {
+        assert_eq!(
+            signal_match_rule(":device.1", "org.example.Control").unwrap(),
+            "type='signal',interface='org.example.Control',sender=':device.1'"
+        );
+        assert!(signal_match_rule(":device.1", "org.example.Control',member='Ping").is_err());
+        assert!(signal_match_rule(
+            ":device.1',interface='org.example.Other",
+            "org.example.Control"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn signal_monitors_filter_by_service_and_interface() {
+        let monitor = SignalMonitor {
+            sender: ":device.1".to_owned(),
+            interface: "org.example.Control".to_owned(),
+            match_rule: String::new(),
+        };
+        let signal = Message {
+            endian: alljoyn::Endian::Little,
+            message_type: MessageType::Signal,
+            flags: 0,
+            version: 1,
+            serial: 1,
+            fields: vec![
+                HeaderField::Path("/org/example/Control".to_owned()),
+                HeaderField::Interface("org.example.Control".to_owned()),
+                HeaderField::Member("Changed".to_owned()),
+                HeaderField::Sender(":device.1".to_owned()),
+                HeaderField::Signature("u".to_owned()),
+            ],
+            body: alljoyn::encode_body(alljoyn::Endian::Little, "u", &[Value::UInt32(7)]).unwrap(),
+        };
+        assert!(signal_matches_monitor(&monitor, &signal));
+
+        let wrong_interface = Message {
+            fields: vec![
+                HeaderField::Path("/org/example/Control".to_owned()),
+                HeaderField::Interface("org.example.Other".to_owned()),
+                HeaderField::Member("Changed".to_owned()),
+                HeaderField::Sender(":device.1".to_owned()),
+                HeaderField::Signature("u".to_owned()),
+            ],
+            ..signal.clone()
+        };
+        assert!(!signal_matches_monitor(&monitor, &wrong_interface));
+
+        let wrong_sender = Message {
+            fields: vec![
+                HeaderField::Path("/org/example/Control".to_owned()),
+                HeaderField::Interface("org.example.Control".to_owned()),
+                HeaderField::Member("Changed".to_owned()),
+                HeaderField::Sender(":device.2".to_owned()),
+                HeaderField::Signature("u".to_owned()),
+            ],
+            ..signal
+        };
+        assert!(!signal_matches_monitor(&monitor, &wrong_sender));
+    }
+
+    #[tokio::test]
+    async fn monitor_registers_interface_match_and_joins_the_service() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let bus = BusAttachment::new();
+        bus.connect_stream(client).await.unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let ping = alljoyn::read_message(&mut server).await.unwrap();
+            assert_eq!(
+                ping.field(2),
+                Some(&HeaderField::Interface(
+                    "org.freedesktop.DBus.Peer".to_owned()
+                ))
+            );
+            server
+                .write_all(&method_return_for(&ping, "", &[]).encode().unwrap())
+                .await
+                .unwrap();
+
+            let add_match = alljoyn::read_message(&mut server).await.unwrap();
+            assert_eq!(
+                add_match.field(3),
+                Some(&HeaderField::Member("AddMatch".to_owned()))
+            );
+            assert_eq!(
+                add_match.decode_body().unwrap(),
+                [Value::String(
+                    "type='signal',interface='org.example.Control',sender=':device.1'".to_owned()
+                )]
+            );
+            server
+                .write_all(&method_return_for(&add_match, "", &[]).encode().unwrap())
+                .await
+                .unwrap();
+
+            let join = alljoyn::read_message(&mut server).await.unwrap();
+            assert_eq!(
+                join.field(3),
+                Some(&HeaderField::Member("JoinSession".to_owned()))
+            );
+            let join_reply = method_return_for(
+                &join,
+                "uua{sv}",
+                &[
+                    Value::UInt32(1),
+                    Value::UInt32(77),
+                    Value::Array {
+                        element_type: SignatureType::DictEntry(
+                            Box::new(SignatureType::String),
+                            Box::new(SignatureType::Variant),
+                        ),
+                        values: Vec::new(),
+                    },
+                ],
+            );
+            server
+                .write_all(&join_reply.encode().unwrap())
+                .await
+                .unwrap();
+
+            let remove_match = alljoyn::read_message(&mut server).await.unwrap();
+            assert_eq!(
+                remove_match.field(3),
+                Some(&HeaderField::Member("RemoveMatch".to_owned()))
+            );
+            server
+                .write_all(&method_return_for(&remove_match, "", &[]).encode().unwrap())
+                .await
+                .unwrap();
+        });
+
+        let mut service = service(":device.1", &[]);
+        service.announcement.objects = vec![alljoyn::AboutObjectDescription {
+            path: "/org/example/Control".to_owned(),
+            interfaces: vec!["org.example.Control".to_owned()],
+        }];
+        let mut monitors = Vec::new();
+        start_monitor(&bus, &mut service, 1, "org.example.Control", &mut monitors)
+            .await
+            .unwrap();
+        assert_eq!(service.session_id, Some(77));
+        assert_eq!(monitors.len(), 1);
+        stop_monitor(&bus, ":device.1", "org.example.Control", &mut monitors).await;
+        assert!(monitors.is_empty());
+
+        server_task.await.unwrap();
+        bus.disconnect().await;
     }
 
     #[test]
