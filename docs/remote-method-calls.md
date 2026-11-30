@@ -156,6 +156,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let xml = proxy.introspect().await?;
     println!("Introspection de {object_path} :\n{xml}");
 
+    // Pour manipuler l'introspection comme un arbre typé, ajoute le crate
+    // `alljoyn-introspection` à ton application et parse le XML brut :
+    let node = alljoyn_introspection::parse(&xml)?;
+    for interface in &node.interfaces {
+        for method in &interface.methods {
+            println!(
+                "{}.{}({}) -> {}",
+                interface.name,
+                method.name,
+                method.input_signature(),
+                method.output_signature()
+            );
+        }
+    }
+
     // Exemple : SetMode prend une chaîne (signature d'entrée "s").
     // Remplace ces valeurs par celles de la méthode que tu veux appeler.
     let call_result = proxy

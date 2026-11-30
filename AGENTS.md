@@ -19,10 +19,12 @@ protocolaire et rester couverts par des tests ciblés.
   introspection et conversions entre valeurs Rust et AllJoyn, y compris les
   structs, dictionnaires et variants.
 - `alljoyn-macros/` : crate procédural `alljoyn-macros`, réexporté par `alljoyn`.
+- `alljoyn-introspection/` : modèle typé et parseur XML indépendant pour les
+  nœuds, interfaces, méthodes, signaux, propriétés, arguments et annotations.
 - `examples/` : console cliente, découverte/introspection et exemples de
   services bas niveau ou déclaratifs.
-- `docs/` : guides en français pour la console, les appels distants et les
-  services bas niveau ou déclaratifs.
+- `docs/` : guides en français pour la console, les appels distants,
+  l'introspection typée et les services bas niveau ou déclaratifs.
 - `tests/router_live.rs` : tests d'intégration nécessitant un routeur réel sur
   `127.0.0.1:9955`.
 
@@ -84,7 +86,7 @@ cargo run --example macro_service -- 127.0.0.1:9955
 
 - L'authentification TCP implémente actuellement le mécanisme `ANONYMOUS`.
 - `ProxyObject::introspect` renvoie le XML brut ; le parseur orienté console
-  n'est pas encore une API générale d'introspection typée.
+  utilise `alljoyn-introspection` pour le convertir en données typées.
 - Les macros ne prennent pas encore en charge les signaux ciblés sur une
   session ni le dispatch concurrent/mutable ; voir leur guide pour les autres
   contraintes.

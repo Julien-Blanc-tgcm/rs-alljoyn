@@ -10,10 +10,7 @@ use alljoyn::{
     FindAdvertisedNameReply, HeaderField, Message, MessageType, RemoteErrorKind, SignatureType,
     StandardErrorKind, Value,
 };
-use quick_xml::{
-    events::{BytesStart, Event},
-    Reader,
-};
+use alljoyn_introspection::{parse as parse_introspection, ArgumentDirection, Method, Node};
 use serde_json::{json, Map, Number, Value as JsonValue};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -36,25 +33,7 @@ struct SignalMonitor {
 
 struct RemoteObject {
     path: String,
-    methods: Vec<RemoteMethod>,
-}
-
-struct RemoteMethod {
-    interface: String,
-    name: String,
-    input_signature: String,
-    input_types: Vec<SignatureType>,
-    output_signature: String,
-    output_types: Vec<SignatureType>,
-}
-
-struct MethodBuilder {
-    interface: String,
-    name: String,
-    input_signature: String,
-    input_types: Vec<SignatureType>,
-    output_signature: String,
-    output_types: Vec<SignatureType>,
+    introspection: Option<Node>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -691,20 +670,37 @@ async fn inspect_service(bus: &BusAttachment, service: &mut Service) {
             .await
         {
             Ok(xml) => match parse_introspection(&xml) {
-                Ok(methods) => {
-                    object.methods = methods;
-                    println!("Methods at {}:", object.path);
-                    if object.methods.is_empty() {
-                        println!("  (no methods found)");
+                Ok(introspection) => {
+                    object.introspection = Some(introspection);
+                    println!("Introspection at {}:", object.path);
+                    let mut entries = 0;
+                    if let Some(introspection) = &object.introspection {
+                        for interface in &introspection.interfaces {
+                            println!("  Interface {}", interface.name);
+                            for method in &interface.methods {
+                                entries += 1;
+                                println!(
+                                    "    Method {}({}) -> {}",
+                                    method.name,
+                                    method.input_signature(),
+                                    method.output_signature()
+                                );
+                            }
+                            for signal in &interface.signals {
+                                entries += 1;
+                                println!("    Signal {}({})", signal.name, signal.signature());
+                            }
+                            for property in &interface.properties {
+                                entries += 1;
+                                println!(
+                                    "    Property {}: {} ({:?})",
+                                    property.name, property.signature, property.access
+                                );
+                            }
+                        }
                     }
-                    for method in &object.methods {
-                        println!(
-                            "  {}.{}({}) -> {}",
-                            method.interface,
-                            method.name,
-                            method.input_signature,
-                            method.output_signature
-                        );
+                    if entries == 0 {
+                        println!("    (no methods, signals, or properties found)");
                     }
                 }
                 Err(error) => {
@@ -752,7 +748,7 @@ fn register_service(
             .iter()
             .map(|object| RemoteObject {
                 path: object.path.clone(),
-                methods: Vec::new(),
+                introspection: None,
             })
             .collect(),
         announcement,
@@ -891,11 +887,24 @@ async fn call_command(bus: &BusAttachment, line: &str, services: &[Service]) -> 
     let (interface, method_name) = full_method
         .rsplit_once('.')
         .ok_or_else(|| "method must be written as <interface.method>".to_owned())?;
-    let method = object
-        .methods
+    let introspection = object
+        .introspection
+        .as_ref()
+        .ok_or_else(|| "inspect this service first to load its introspection".to_owned())?;
+    let method = introspection
+        .interfaces
         .iter()
-        .find(|method| method.interface == interface && method.name == method_name)
+        .find(|candidate| candidate.name == interface)
+        .and_then(|interface| {
+            interface
+                .methods
+                .iter()
+                .find(|method| method.name == method_name)
+        })
         .ok_or_else(|| format!("method {full_method} was not found; inspect the service first"))?;
+    let input_signature = method.input_signature();
+    let input_types = method_signature_types(method, ArgumentDirection::In)?;
+    let output_types = method_signature_types(method, ArgumentDirection::Out)?;
 
     let json_arguments = if json_arguments.is_empty() {
         JsonValue::Array(Vec::new())
@@ -906,15 +915,14 @@ async fn call_command(bus: &BusAttachment, line: &str, services: &[Service]) -> 
     let JsonValue::Array(arguments) = json_arguments else {
         return Err("method arguments must be a JSON array".to_owned());
     };
-    if arguments.len() != method.input_types.len() {
+    if arguments.len() != input_types.len() {
         return Err(format!(
             "method expects {} arguments, received {}",
-            method.input_types.len(),
+            input_types.len(),
             arguments.len()
         ));
     }
-    let values = method
-        .input_types
+    let values = input_types
         .iter()
         .zip(&arguments)
         .map(|(ty, argument)| json_to_value(ty, argument))
@@ -922,13 +930,13 @@ async fn call_command(bus: &BusAttachment, line: &str, services: &[Service]) -> 
     let reply = bus
         .proxy_object(&service.announcement.sender, path)
         .with_session_id(session_id)
-        .call_method(interface, method_name, &method.input_signature, &values)
+        .call_method(interface, method_name, &input_signature, &values)
         .await
         .map_err(|error| error.to_string())?;
-    if reply.len() != method.output_types.len() {
+    if reply.len() != output_types.len() {
         return Err(format!(
             "method signature declares {} outputs but router returned {}",
-            method.output_types.len(),
+            output_types.len(),
             reply.len()
         ));
     }
@@ -943,6 +951,28 @@ async fn call_command(bus: &BusAttachment, line: &str, services: &[Service]) -> 
     Ok(())
 }
 
+fn method_signature_types(
+    method: &Method,
+    direction: ArgumentDirection,
+) -> Result<Vec<SignatureType>, String> {
+    method
+        .arguments
+        .iter()
+        .filter(|argument| argument.direction == direction)
+        .map(|argument| {
+            let mut types = parse_signature(argument.signature.as_str())
+                .map_err(|error| format!("invalid introspection type: {error}"))?;
+            if types.len() != 1 {
+                return Err(format!(
+                    "argument type {:?} must contain exactly one type",
+                    argument.signature.as_str()
+                ));
+            }
+            Ok(types.remove(0))
+        })
+        .collect()
+}
+
 fn take_token<'a>(input: &'a str, cursor: &mut usize) -> Option<&'a str> {
     let remaining = &input[*cursor..];
     let start = remaining.find(|character: char| !character.is_whitespace())?;
@@ -953,111 +983,6 @@ fn take_token<'a>(input: &'a str, cursor: &mut usize) -> Option<&'a str> {
         .unwrap_or(input.len());
     *cursor = token_end;
     Some(&input[token_start..token_end])
-}
-
-fn parse_introspection(xml: &str) -> Result<Vec<RemoteMethod>, String> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut interface = None::<String>;
-    let mut method = None::<MethodBuilder>;
-    let mut methods = Vec::new();
-
-    loop {
-        match reader.read_event().map_err(|error| error.to_string())? {
-            Event::Start(element) => match element.name().as_ref() {
-                b"interface" => {
-                    interface = attribute(&element, b"name", &reader)?;
-                }
-                b"method" => {
-                    if let Some(interface) = &interface {
-                        if let Some(name) = attribute(&element, b"name", &reader)? {
-                            method = Some(MethodBuilder {
-                                interface: interface.clone(),
-                                name,
-                                input_signature: String::new(),
-                                input_types: Vec::new(),
-                                output_signature: String::new(),
-                                output_types: Vec::new(),
-                            });
-                        }
-                    }
-                }
-                b"arg" => {
-                    if let Some(method) = &mut method {
-                        add_argument(method, &element, &reader)?;
-                    }
-                }
-                _ => {}
-            },
-            Event::Empty(element) if element.name().as_ref() == b"arg" => {
-                if let Some(method) = &mut method {
-                    add_argument(method, &element, &reader)?;
-                }
-            }
-            Event::End(element) => match element.name().as_ref() {
-                b"method" => {
-                    if let Some(method) = method.take() {
-                        methods.push(RemoteMethod {
-                            interface: method.interface,
-                            name: method.name,
-                            input_signature: method.input_signature,
-                            input_types: method.input_types,
-                            output_signature: method.output_signature,
-                            output_types: method.output_types,
-                        });
-                    }
-                }
-                b"interface" => interface = None,
-                _ => {}
-            },
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    Ok(methods)
-}
-
-fn attribute(
-    element: &BytesStart<'_>,
-    name: &[u8],
-    reader: &Reader<&[u8]>,
-) -> Result<Option<String>, String> {
-    for attribute in element.attributes() {
-        let attribute = attribute.map_err(|error| error.to_string())?;
-        if attribute.key.as_ref() == name {
-            return attribute
-                .decode_and_unescape_value(reader.decoder())
-                .map(|value| Some(value.into_owned()))
-                .map_err(|error| error.to_string());
-        }
-    }
-    Ok(None)
-}
-
-fn add_argument(
-    method: &mut MethodBuilder,
-    element: &BytesStart<'_>,
-    reader: &Reader<&[u8]>,
-) -> Result<(), String> {
-    let Some(signature) = attribute(element, b"type", reader)? else {
-        return Err(format!(
-            "argument in {}.{} has no type",
-            method.interface, method.name
-        ));
-    };
-    let mut types = parse_signature(&signature).map_err(|error| error.to_string())?;
-    if types.len() != 1 {
-        return Err(format!("invalid introspection argument type {signature:?}"));
-    }
-    let ty = types.remove(0);
-    if attribute(element, b"direction", reader)?.as_deref() == Some("out") {
-        method.output_signature.push_str(&signature);
-        method.output_types.push(ty);
-    } else {
-        method.input_signature.push_str(&signature);
-        method.input_types.push(ty);
-    }
-    Ok(())
 }
 
 fn json_to_value(ty: &SignatureType, json: &JsonValue) -> Result<Value, String> {
@@ -1714,8 +1639,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_method_signatures_from_introspection() {
-        let methods = parse_introspection(
+    fn consumes_typed_introspection_for_method_calls() {
+        let node = parse_introspection(
             r#"<node><interface name="org.example.Service">
                  <method name="Echo"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
                  <method name="Set"><arg type="a{sv}"/></method>
@@ -1723,11 +1648,17 @@ mod tests {
                </interface></node>"#,
         )
         .unwrap();
-        assert_eq!(methods.len(), 2);
-        assert_eq!(methods[0].input_signature, "s");
-        assert_eq!(methods[0].output_signature, "s");
-        assert_eq!(methods[1].input_signature, "a{sv}");
-        assert_eq!(methods[1].output_signature, "");
+        let interface = &node.interfaces[0];
+        let echo = &interface.methods[0];
+        assert_eq!(echo.input_signature(), "s");
+        assert_eq!(echo.output_signature(), "s");
+        assert_eq!(
+            method_signature_types(echo, ArgumentDirection::In).unwrap(),
+            [SignatureType::String]
+        );
+        assert_eq!(interface.methods[1].input_signature(), "a{sv}");
+        assert_eq!(interface.methods[1].output_signature(), "");
+        assert_eq!(interface.signals[0].signature(), "u");
     }
 
     #[test]

@@ -27,8 +27,8 @@ rapportée par le transport.
 
 - `list` affiche les services et objets annoncés ; leur numéro sert dans les
   commandes suivantes.
-- `inspect <numéro>` rejoint la session du service, introspecte ses objets et
-  liste les méthodes avec leurs signatures.
+- `inspect <numéro>` rejoint la session du service, parse l'introspection
+  typée de ses objets, puis liste interfaces, méthodes, signaux et propriétés.
 - `call <numéro> <chemin> <interface.méthode> [arguments JSON]` appelle une
   méthode. Les arguments sont un tableau JSON dans l'ordre de la signature.
 - `monitor <numéro> <interface>` rejoint la session si nécessaire et affiche
@@ -43,9 +43,11 @@ alljoyn> list
 1. :service.1 (session port 10000, not joined)
    /org/example/Service: org.example.Service
 alljoyn> inspect 1
-Methods at /org/example/Service:
-  org.freedesktop.DBus.Introspectable.Introspect() -> s
-  org.example.Service.Echo(s) -> s
+Introspection at /org/example/Service:
+  Interface org.freedesktop.DBus.Introspectable
+    Method Introspect() -> s
+  Interface org.example.Service
+    Method Echo(s) -> s
 alljoyn> monitor 1 org.example.Service
 Monitoring org.example.Service on service :service.1 (number 1).
 [signal] :service.1 /org/example/Service org.example.Service.StatusChanged (u) [1]
