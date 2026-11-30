@@ -269,7 +269,7 @@ pub struct AboutAnnouncement {
     pub objects: Vec<AboutObjectDescription>,
 }
 
-/// Options used to bind an AllJoyn session port.
+/// Options used to join a session or bind an AllJoyn session port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionOptions {
     pub traffic: u8,
@@ -817,15 +817,26 @@ impl BusAttachment {
         .await
     }
 
-    /// Joins a remote session using the default message-traffic options.
+    /// Joins a remote session using the default session options.
     pub async fn join_session(&self, host: &str, port: u16) -> Result<u32, BusError> {
+        self.join_session_with_options(host, port, SessionOptions::default())
+            .await
+    }
+
+    /// Joins a remote session with explicitly requested session options.
+    pub async fn join_session_with_options(
+        &self,
+        host: &str,
+        port: u16,
+        options: SessionOptions,
+    ) -> Result<u32, BusError> {
         let body = crate::encode_body(
             crate::Endian::Little,
             "sqa{sv}",
             &[
                 crate::Value::String(host.to_owned()),
                 crate::Value::UInt16(port),
-                session_options(SessionOptions::default()),
+                session_options(options),
             ],
         )?;
         let reply = self
@@ -2617,6 +2628,13 @@ mod tests {
         let (client, mut server) = tokio::io::duplex(8192);
         let attachment = BusAttachment::new();
         attachment.connect_stream(client).await.unwrap();
+        let options = SessionOptions {
+            traffic: 1,
+            is_multipoint: true,
+            proximity: 1,
+            transports: 4,
+            name_transfer: 1,
+        };
 
         let server_task = tokio::spawn(async move {
             let join = read_message(&mut server).await.unwrap();
@@ -2629,7 +2647,7 @@ mod tests {
                 [
                     crate::Value::String(":service.1".to_owned()),
                     crate::Value::UInt16(42),
-                    session_options(SessionOptions::default()),
+                    session_options(options),
                 ]
             );
             let body = crate::encode_body(
@@ -2638,7 +2656,7 @@ mod tests {
                 &[
                     crate::Value::UInt32(1),
                     crate::Value::UInt32(1234),
-                    session_options(SessionOptions::default()),
+                    session_options(options),
                 ],
             )
             .unwrap();
@@ -2696,7 +2714,10 @@ mod tests {
             server.write_all(&reply.encode().unwrap()).await.unwrap();
         });
 
-        let session_id = attachment.join_session(":service.1", 42).await.unwrap();
+        let session_id = attachment
+            .join_session_with_options(":service.1", 42, options)
+            .await
+            .unwrap();
         assert_eq!(session_id, 1234);
         let result = attachment
             .proxy_object(":service.1", "/org/example")

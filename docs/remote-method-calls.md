@@ -21,6 +21,29 @@ Les services qui n'émettent pas `About.Announce` ne fournissent pas ces
 informations par cette API ; il faut alors connaître leur port et leurs chemins
 par une autre source.
 
+`join_session(host, port)` utilise les options par défaut. Pour demander des
+options ou transports spécifiques, utilise `join_session_with_options` :
+
+```rust
+use alljoyn::SessionOptions;
+
+let session_id = bus
+    .join_session_with_options(
+        &announcement.sender,
+        announcement.session_port,
+        SessionOptions {
+            transports: 0x0004,
+            proximity: 0x01,
+            ..SessionOptions::default()
+        },
+    )
+    .await?;
+```
+
+Les autres champs (`traffic`, `is_multipoint` et `name_transfer`) sont aussi
+configurables. Le routeur et le service distant peuvent refuser une demande
+incompatible ; l'API renvoie alors une erreur.
+
 Le nom de `FoundAdvertisedName` et le `sender` d'`About.Announce` peuvent être
 différents : le premier est souvent un nom annoncé, le second le nom unique du
 client distant. `AboutAnnouncement.sender` est celui à utiliser pour
