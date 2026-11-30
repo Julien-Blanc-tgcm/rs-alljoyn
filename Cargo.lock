@@ -9,6 +9,8 @@ dependencies = [
  "alljoyn-client-macros",
  "alljoyn-introspection",
  "alljoyn-macros",
+ "alljoyn-router",
+ "alljoyn-wire",
  "serde_json",
  "tokio",
  "uuid",
@@ -37,6 +39,23 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "alljoyn-router"
+version = "0.1.0"
+dependencies = [
+ "alljoyn",
+ "alljoyn-wire",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "alljoyn-wire"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]

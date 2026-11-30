@@ -485,7 +485,7 @@ impl<'a> Decoder<'a> {
     }
 }
 
-pub(crate) fn is_valid_object_path(path: &str) -> bool {
+pub fn is_valid_object_path(path: &str) -> bool {
     if path == "/" {
         return true;
     }

@@ -10,16 +10,16 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, ToSocketAddrs},
     sync::{broadcast, mpsc, oneshot, watch, Mutex},
     task::JoinHandle,
 };
 
 use crate::{read_message, DecodeError, EncodeError, HeaderField, Message, MessageType};
+use alljoyn_wire::auth::{is_guid, read_auth_line};
 
 const HELLO_FLAGS: u8 = 0x02 | 0x04;
-const MAX_AUTH_LINE_LEN: usize = 4096;
 const STATE_NEW: u8 = 0;
 const STATE_CONNECTED: u8 = 1;
 const STATE_CLOSED: u8 = 2;
@@ -728,7 +728,7 @@ impl ProxyObject<'_> {
         signature: &str,
         arguments: &[crate::Value],
     ) -> Result<Vec<crate::Value>, BusError> {
-        let body = crate::encoder::encode_body(crate::Endian::Little, signature, arguments)?;
+        let body = alljoyn_wire::encode_body(crate::Endian::Little, signature, arguments)?;
         let mut fields = vec![
             HeaderField::Path(self.path.clone()),
             HeaderField::Interface(interface.to_owned()),
@@ -1816,7 +1816,9 @@ where
 {
     stream.write_all(&[0]).await?;
     stream.write_all(b"AUTH ANONYMOUS\r\n").await?;
-    let response = read_auth_line(stream).await?;
+    let response = read_auth_line(stream)
+        .await
+        .map_err(|error| BusError::Authentication(error.to_string()))?;
     let mut parts = response.split_ascii_whitespace();
     let router_guid = match (parts.next(), parts.next(), parts.next()) {
         (Some("OK"), Some(router_guid), None) if is_guid(router_guid) => router_guid.to_owned(),
@@ -1830,37 +1832,6 @@ where
     let begin = format!("BEGIN {global_guid}\r\n");
     stream.write_all(begin.as_bytes()).await?;
     Ok(router_guid)
-}
-
-pub(crate) async fn read_auth_line<R>(reader: &mut R) -> Result<String, BusError>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut line = Vec::new();
-    loop {
-        let byte = reader.read_u8().await?;
-        line.push(byte);
-        if line.len() > MAX_AUTH_LINE_LEN {
-            return Err(BusError::Authentication(
-                "authentication response line is too long".to_owned(),
-            ));
-        }
-        if byte == b'\n' {
-            break;
-        }
-    }
-    if line.len() < 2 || line[line.len() - 2..] != *b"\r\n" {
-        return Err(BusError::Authentication(
-            "authentication response must end in CRLF".to_owned(),
-        ));
-    }
-    line.truncate(line.len() - 2);
-    String::from_utf8(line)
-        .map_err(|_| BusError::Authentication("authentication response is not ASCII".to_owned()))
-}
-
-pub(crate) fn is_guid(value: &str) -> bool {
-    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn dbus_hello(global_guid: &str) -> Message {
@@ -2494,7 +2465,7 @@ fn signal_match_rule(
 }
 
 fn validate_signal_identity(path: &str, interface: &str, member: &str) -> Result<(), BusError> {
-    if !crate::body::is_valid_object_path(path) {
+    if !alljoyn_wire::body::is_valid_object_path(path) {
         return Err(BusError::InvalidSignalSubscription("invalid object path"));
     }
     if !is_valid_interface_name(interface) {
@@ -2591,6 +2562,7 @@ fn fail_pending(inner: &Inner) {
 mod tests {
     use super::*;
     use crate::{Endian, HeaderField, Message, Value};
+    use tokio::io::AsyncReadExt;
 
     fn method_call(serial: u32) -> Message {
         Message {

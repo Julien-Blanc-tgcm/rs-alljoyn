@@ -11,10 +11,12 @@ uuid = { version = "1", features = ["v4"] }
 serde_json = "1"
 alljoyn-client-macros = { path = "alljoyn-client-macros" }
 alljoyn-macros = { path = "alljoyn-macros" }
+alljoyn-router = { path = "alljoyn-router" }
+alljoyn-wire = { path = "alljoyn-wire" }
 
 [dev-dependencies]
 alljoyn-introspection = { path = "alljoyn-introspection" }
 
 [workspace]
-members = ["alljoyn-client-macros", "alljoyn-introspection", "alljoyn-macros"]
+members = ["alljoyn-client-macros", "alljoyn-introspection", "alljoyn-macros", "alljoyn-router", "alljoyn-wire"]
 resolver = "2"

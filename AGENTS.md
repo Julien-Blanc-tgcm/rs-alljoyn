@@ -10,11 +10,14 @@ protocolaire et rester couverts par des tests ciblés.
 
 ## Structure
 
-- `src/parser.rs`, `src/message.rs`, `src/body.rs` et `src/encoder.rs` :
-  framing des messages, en-têtes, signatures et valeurs wire.
+- `alljoyn-wire/` : crate de base avec le framing des messages, les en-têtes,
+  signatures et valeurs wire (`message`, `body`, `encoder`, `parser`) et les
+  primitives d'authentification TCP (`auth`) ; réexporté par `alljoyn`.
+- `alljoyn-router/` : routeur AllJoyn en développement incrémental (librairie
+  et binaire daemon) ; le MVP déplacé depuis `src/router.rs` y sert de base,
+  et il est réexporté par `alljoyn` pour compatibilité.
 - `src/bus.rs` : connexion Tokio, appels/réponses, découverte, annonces About,
   sessions, signaux, proxy, gestion des tâches réseau et erreurs distantes.
-- `src/router.rs` : routeur MVP utilisé notamment pour les tests locaux.
 - `src/service.rs`, `src/service_value.rs` : enregistrement de services,
   introspection et conversions entre valeurs Rust et AllJoyn, y compris les
   structs, dictionnaires et variants.

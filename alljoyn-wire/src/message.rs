@@ -42,7 +42,7 @@ pub enum HeaderField {
 }
 
 impl HeaderField {
-    pub(crate) fn code(&self) -> u8 {
+    pub fn code(&self) -> u8 {
         match self {
             Self::Path(_) => 1,
             Self::Interface(_) => 2,
