@@ -244,6 +244,31 @@ Si l'appel renvoie `BusError::RemoteError`, vérifie notamment le nom d'interfac
 le membre, le chemin, la signature et le fait que le proxy a été créé avec le
 `SessionId` obtenu par `join_session`.
 
+## Délais et annulation des appels
+
+`call` et `call_method` attendent sans limite de temps par défaut. Pour borner
+l'attente, utilise `BusAttachment::call_with_timeout` ou
+`ProxyObject::call_method_with_timeout` :
+
+```rust,ignore
+let values = proxy
+    .call_method_with_timeout(
+        "org.example.Control",
+        "GetState",
+        "",
+        &[],
+        std::time::Duration::from_secs(2),
+    )
+    .await?;
+```
+
+À l'expiration, l'appel renvoie `BusError::Timeout`. Les appels sont aussi
+annulables en abandonnant leur future ou en annulant la tâche Tokio qui l'exécute :
+l'entrée de réponse en attente est immédiatement retirée. `disconnect()` et la
+destruction de `BusAttachment` réveillent les appels encore en attente avec une
+erreur de connexion fermée. L'annulation arrête l'attente locale ; elle ne peut
+pas garantir que le service distant ait interrompu le traitement déjà commencé.
+
 L'erreur distante expose son nom d'origine (`error_name`), son texte éventuel
 (`message`) et sa classification (`kind`). Les erreurs D-Bus standard sont
 classées dans `RemoteErrorKind::Standard`; les noms AllJoyn connus, notamment

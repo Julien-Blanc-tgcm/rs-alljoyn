@@ -1,7 +1,12 @@
-use std::fmt;
 use std::sync::{
     atomic::{AtomicU32, AtomicU8, Ordering},
     Arc,
+};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Mutex as StdMutex, MutexGuard},
+    time::Duration,
 };
 
 use tokio::{
@@ -144,6 +149,7 @@ pub enum BusError {
     NotMethodCall,
     InvalidKeepaliveInterval,
     KeepaliveAlreadyEnabled,
+    Timeout,
     InvalidMethodReply(&'static str),
     ConnectionClosed,
     OutboundClosed,
@@ -177,6 +183,7 @@ impl fmt::Display for BusError {
                 f.write_str("keepalive interval must be greater than zero")
             }
             Self::KeepaliveAlreadyEnabled => f.write_str("keepalive is already enabled"),
+            Self::Timeout => f.write_str("method call timed out"),
             Self::InvalidMethodReply(reason) => write!(f, "cannot reply to method call: {reason}"),
             Self::ConnectionClosed => f.write_str("connection closed before a reply arrived"),
             Self::OutboundClosed => f.write_str("outbound message queue is closed"),
@@ -620,10 +627,12 @@ impl SignalReceiver<'_> {
     }
 }
 
+type PendingCalls = HashMap<u32, oneshot::Sender<Result<Message, BusError>>>;
+
 struct Inner {
     state: AtomicU8,
     next_serial: AtomicU32,
-    pending: Mutex<std::collections::HashMap<u32, oneshot::Sender<Result<Message, BusError>>>>,
+    pending: StdMutex<PendingCalls>,
     incoming: broadcast::Sender<Message>,
     closed: watch::Sender<bool>,
     last_error: watch::Sender<Option<String>>,
@@ -631,6 +640,12 @@ struct Inner {
 }
 
 impl Inner {
+    fn pending(&self) -> MutexGuard<'_, PendingCalls> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn close(&self, reason: Option<String>) {
         self.state.store(STATE_CLOSED, Ordering::Release);
         self.closed.send_replace(true);
@@ -648,6 +663,26 @@ impl Inner {
             if serial != 0 {
                 return serial;
             }
+        }
+    }
+}
+
+struct PendingCallGuard<'a> {
+    inner: &'a Inner,
+    serial: u32,
+    active: bool,
+}
+
+impl PendingCallGuard<'_> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingCallGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.inner.pending().remove(&self.serial);
         }
     }
 }
@@ -728,6 +763,24 @@ impl ProxyObject<'_> {
         Ok(reply.decode_body()?)
     }
 
+    /// Calls a method and returns [`BusError::Timeout`] if it does not finish
+    /// within `timeout`. Dropping this future also cancels its pending call.
+    pub async fn call_method_with_timeout(
+        &self,
+        interface: &str,
+        member: &str,
+        signature: &str,
+        arguments: &[crate::Value],
+        timeout: Duration,
+    ) -> Result<Vec<crate::Value>, BusError> {
+        tokio::time::timeout(
+            timeout,
+            self.call_method(interface, member, signature, arguments),
+        )
+        .await
+        .map_err(|_| BusError::Timeout)?
+    }
+
     /// Calls `org.freedesktop.DBus.Introspectable.Introspect` on this object.
     pub async fn introspect(&self) -> Result<String, BusError> {
         let values = self
@@ -752,7 +805,7 @@ impl BusAttachment {
             inner: Arc::new(Inner {
                 state: AtomicU8::new(STATE_NEW),
                 next_serial: AtomicU32::new(0),
-                pending: Mutex::new(std::collections::HashMap::new()),
+                pending: StdMutex::new(HashMap::new()),
                 incoming,
                 closed,
                 last_error,
@@ -1322,6 +1375,18 @@ impl BusAttachment {
         call_inner(&self.inner, &outbound, unique_name.as_deref(), message).await
     }
 
+    /// Sends a method call with a deadline, returning [`BusError::Timeout`] if
+    /// no reply arrives in time. Dropping this future cancels its pending call.
+    pub async fn call_with_timeout(
+        &self,
+        message: Message,
+        timeout: Duration,
+    ) -> Result<Message, BusError> {
+        tokio::time::timeout(timeout, self.call(message))
+            .await
+            .map_err(|_| BusError::Timeout)?
+    }
+
     /// Requests ownership of a well-known bus name.
     ///
     /// `flags` uses the `REQUEST_NAME_*` D-Bus name flags.
@@ -1419,7 +1484,7 @@ impl BusAttachment {
 
     pub async fn disconnect(&self) {
         self.inner.close(None);
-        fail_pending(&self.inner).await;
+        fail_pending(&self.inner);
         if let Some(mut connection) = self.connection.lock().await.take() {
             drop(connection.outbound);
             if let Some(keepalive) = connection.keepalive.take() {
@@ -1475,7 +1540,7 @@ async fn call_inner(
     insert_sender(&mut message, unique_name);
     let (reply_tx, reply_rx) = oneshot::channel();
     let (serial, bytes) = {
-        let mut pending = inner.pending.lock().await;
+        let mut pending = inner.pending();
         if inner.state.load(Ordering::Acquire) != STATE_CONNECTED {
             return Err(BusError::ConnectionClosed);
         }
@@ -1491,11 +1556,18 @@ async fn call_inner(
         (serial, bytes)
     };
 
-    if outbound.send(bytes).await.is_err() {
-        inner.pending.lock().await.remove(&serial);
-        return Err(BusError::OutboundClosed);
-    }
-    reply_rx.await.map_err(|_| BusError::ConnectionClosed)?
+    let mut pending_call = PendingCallGuard {
+        inner,
+        serial,
+        active: true,
+    };
+    outbound
+        .send(bytes)
+        .await
+        .map_err(|_| BusError::OutboundClosed)?;
+    let result = reply_rx.await.map_err(|_| BusError::ConnectionClosed);
+    pending_call.disarm();
+    result?
 }
 
 fn insert_sender(message: &mut Message, unique_name: Option<&str>) {
@@ -1544,7 +1616,7 @@ async fn keepalive_loop(
                 {
                     if inner.state.load(Ordering::Acquire) == STATE_CONNECTED {
                         inner.close(Some(format!("router keepalive failed: {error}")));
-                        fail_pending(&inner).await;
+                        fail_pending(&inner);
                     }
                     break;
                 }
@@ -1602,6 +1674,7 @@ impl Default for BusAttachment {
 impl Drop for BusAttachment {
     fn drop(&mut self) {
         self.inner.close(None);
+        fail_pending(&self.inner);
     }
 }
 
@@ -1639,7 +1712,7 @@ where
             None => break,
         }
     }
-    fail_pending(&inner).await;
+    fail_pending(&inner);
 }
 
 fn is_peer_ping_call(message: &Message) -> bool {
@@ -1734,7 +1807,7 @@ where
             break;
         }
     }
-    fail_pending(&inner).await;
+    fail_pending(&inner);
 }
 
 async fn authenticate_anonymous<S>(stream: &mut S, global_guid: &str) -> Result<String, BusError>
@@ -2498,7 +2571,7 @@ async fn route_message(inner: &Inner, message: Message) {
             _ => None,
         });
         if let Some(reply_serial) = reply_serial {
-            if let Some(reply) = inner.pending.lock().await.remove(&reply_serial) {
+            if let Some(reply) = inner.pending().remove(&reply_serial) {
                 let _ = reply.send(Ok(message));
                 return;
             }
@@ -2507,8 +2580,8 @@ async fn route_message(inner: &Inner, message: Message) {
     let _ = inner.incoming.send(message);
 }
 
-async fn fail_pending(inner: &Inner) {
-    let mut pending = inner.pending.lock().await;
+fn fail_pending(inner: &Inner) {
+    let mut pending = inner.pending();
     for (_, reply) in pending.drain() {
         let _ = reply.send(Err(BusError::ConnectionClosed));
     }
@@ -2792,6 +2865,99 @@ mod tests {
         server_task.await.unwrap();
         attachment.disconnect().await;
         assert!(!attachment.is_connected());
+    }
+
+    #[tokio::test]
+    async fn method_call_timeouts_remove_pending_entries() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let attachment = BusAttachment::new();
+        attachment.connect_stream(client).await.unwrap();
+
+        let server_task = tokio::spawn(async move {
+            read_message(&mut server).await.unwrap();
+            read_message(&mut server).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        assert!(matches!(
+            attachment
+                .call_with_timeout(method_call(0), Duration::from_millis(10))
+                .await,
+            Err(BusError::Timeout)
+        ));
+        assert!(attachment.inner.pending().is_empty());
+
+        assert!(matches!(
+            attachment
+                .proxy_object(":service.1", "/test")
+                .call_method_with_timeout(
+                    "org.example.Test",
+                    "Ping",
+                    "",
+                    &[],
+                    Duration::from_millis(10)
+                )
+                .await,
+            Err(BusError::Timeout)
+        ));
+        assert!(attachment.inner.pending().is_empty());
+
+        server_task.abort();
+        attachment.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_a_method_call_future_removes_its_pending_entry() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let attachment = std::sync::Arc::new(BusAttachment::new());
+        attachment.connect_stream(client).await.unwrap();
+
+        let (request_received, request_received_rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            read_message(&mut server).await.unwrap();
+            let _ = request_received.send(());
+            std::future::pending::<()>().await;
+        });
+
+        let call_attachment = std::sync::Arc::clone(&attachment);
+        let call_task = tokio::spawn(async move { call_attachment.call(method_call(0)).await });
+        request_received_rx.await.unwrap();
+        assert_eq!(attachment.inner.pending().len(), 1);
+
+        call_task.abort();
+        assert!(call_task.await.unwrap_err().is_cancelled());
+        assert!(attachment.inner.pending().is_empty());
+
+        server_task.abort();
+        attachment.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn disconnect_fails_pending_method_calls() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let attachment = std::sync::Arc::new(BusAttachment::new());
+        attachment.connect_stream(client).await.unwrap();
+
+        let (request_received, request_received_rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            read_message(&mut server).await.unwrap();
+            let _ = request_received.send(());
+            std::future::pending::<()>().await;
+        });
+
+        let call_attachment = std::sync::Arc::clone(&attachment);
+        let call_task = tokio::spawn(async move { call_attachment.call(method_call(0)).await });
+        request_received_rx.await.unwrap();
+        assert_eq!(attachment.inner.pending().len(), 1);
+
+        attachment.disconnect().await;
+        assert!(matches!(
+            call_task.await.unwrap(),
+            Err(BusError::ConnectionClosed)
+        ));
+        assert!(attachment.inner.pending().is_empty());
+
+        server_task.abort();
     }
 
     #[tokio::test]

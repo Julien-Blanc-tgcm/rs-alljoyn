@@ -34,6 +34,9 @@ protocolaire et rester couverts par des tests ciblés.
   entrants `org.freedesktop.DBus.Peer.Ping` sont répondus automatiquement dans
   le lecteur réseau : ne pas déplacer ce comportement dans un exemple ou le
   rendre dépendant d'un appel applicatif à `receive()`.
+- Les appels `call`/`call_method` peuvent être bornés avec leurs variantes
+  `*_with_timeout`. Abandonner leur future ou annuler sa tâche retire aussi
+  l'entrée de réponse en attente ; conserver cette annulation sûre.
 - Le keepalive sortant est optionnel et désactivé par défaut ; un client peut
   l'activer avec `BusAttachment::enable_keepalive(Duration)`.
 - Les annonces About peuvent être sessionless et rejouées. La console les
@@ -86,5 +89,5 @@ cargo run --example macro_service -- 127.0.0.1:9955
   session ni le dispatch concurrent/mutable ; voir leur guide pour les autres
   contraintes.
 - La console vérifie les services séquentiellement avec `Peer.Ping` lorsqu'elle
-  ne peut pas résoudre leur nom annoncé. Un pair silencieux qui ne répond ni au
-  ping ni par une erreur peut retarder la commande `list`.
+  ne peut pas résoudre leur nom annoncé. Les vérifications sont bornées, mais
+  `list` peut être retardée par plusieurs délais successifs.

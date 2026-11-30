@@ -16,6 +16,8 @@ use quick_xml::{
 use serde_json::{json, Map, Number, Value as JsonValue};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+const SERVICE_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+
 struct Service {
     announcement: AboutAnnouncement,
     advertised_names: HashSet<String>,
@@ -475,7 +477,7 @@ async fn service_is_active(bus: &BusAttachment, service: &Service) -> Result<boo
         match get_name_owner(bus, advertised_name).await {
             Ok(owner) if owner == service.announcement.sender => return Ok(true),
             Ok(_) => resolved_name_owner = true,
-            Err(BusError::RemoteError(_)) => {}
+            Err(BusError::RemoteError(_) | BusError::Timeout) => {}
             Err(error) => return Err(error),
         }
     }
@@ -484,7 +486,13 @@ async fn service_is_active(bus: &BusAttachment, service: &Service) -> Result<boo
     }
 
     let proxy = bus.proxy_object(&service.announcement.sender, "/");
-    let ping = proxy.call_method("org.freedesktop.DBus.Peer", "Ping", "", &[]);
+    let ping = proxy.call_method_with_timeout(
+        "org.freedesktop.DBus.Peer",
+        "Ping",
+        "",
+        &[],
+        SERVICE_CHECK_TIMEOUT,
+    );
     match ping.await {
         Ok(values) if values.is_empty() => Ok(true),
         Ok(_) => Err(BusError::InvalidRouterReply(
@@ -500,22 +508,24 @@ async fn service_is_active(bus: &BusAttachment, service: &Service) -> Result<boo
         {
             Ok(false)
         }
+        Err(BusError::Timeout) => Ok(false),
         Err(BusError::RemoteError(_)) => Ok(true),
         Err(error) => Err(error),
     }
 }
 
 async fn get_name_owner(bus: &BusAttachment, name: &str) -> Result<String, BusError> {
-    let owner = bus
+    let values = bus
         .proxy_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
-        .call_method(
+        .call_method_with_timeout(
             "org.freedesktop.DBus",
             "GetNameOwner",
             "s",
             &[Value::String(name.to_owned())],
+            SERVICE_CHECK_TIMEOUT,
         )
         .await?;
-    let [Value::String(owner)] = owner.as_slice() else {
+    let [Value::String(owner)] = values.as_slice() else {
         return Err(BusError::InvalidRouterReply(
             "GetNameOwner returned an unexpected reply",
         ));
