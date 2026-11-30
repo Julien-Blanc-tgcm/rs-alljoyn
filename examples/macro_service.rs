@@ -1,8 +1,16 @@
-use std::{error::Error, time::Duration};
+use std::{collections::HashMap, error::Error, time::Duration};
 
 use alljoyn::{
-    alljoyn_service, alljoyn_service_impl, BusAttachment, BusError, MessageType, SessionPortEvent,
+    alljoyn_service, alljoyn_service_impl, AllJoynValue, AllJoynVariant, BusAttachment, BusError,
+    MessageType, SessionPortEvent,
 };
+
+#[derive(Debug, PartialEq, AllJoynValue)]
+struct ServiceState {
+    count: u32,
+    label: String,
+    tags: Vec<String>,
+}
 
 #[alljoyn_service(
     name = "org.example.RustMacroService",
@@ -20,6 +28,29 @@ impl MacroService {
     #[alljoyn_method(interface = "org.example.MacroService", name = "Add")]
     async fn add(&self, left: u32, right: u32) -> Result<u32, String> {
         Ok(left + right)
+    }
+
+    #[alljoyn_method(interface = "org.example.MacroService", name = "EchoState")]
+    async fn echo_state(&self, state: ServiceState) -> Result<ServiceState, String> {
+        Ok(state)
+    }
+
+    #[alljoyn_method(interface = "org.example.MacroService", name = "EchoState2")]
+    async fn echo_state2(
+        &self,
+        count: u32,
+        label: String,
+        tags: Vec<String>,
+    ) -> Result<(u32, String, Vec<String>), String> {
+        Ok((count, label, tags))
+    }
+
+    #[alljoyn_method(interface = "org.example.MacroService", name = "GetMetadata")]
+    async fn get_metadata(&self) -> HashMap<String, AllJoynVariant> {
+        HashMap::from([(
+            "ready".to_owned(),
+            AllJoynVariant::new(true).expect("bool is a supported AllJoyn value"),
+        )])
     }
 
     #[alljoyn_signal(interface = "org.example.MacroService", name = "StatusChanged")]
@@ -102,6 +133,9 @@ mod tests {
     use super::*;
     use alljoyn::{encode_body, read_message, Endian, HeaderField, Message, Value};
 
+    #[derive(Debug, PartialEq, AllJoynValue)]
+    struct NestedState(ServiceState, Vec<String>);
+
     fn call(member: &str, signature: &str, arguments: &[Value]) -> Message {
         Message {
             endian: Endian::Little,
@@ -126,6 +160,12 @@ mod tests {
         assert!(xml.contains("<node name=\"/org/example/MacroService\">"));
         assert!(xml.contains("<method name=\"Echo\">"));
         assert!(xml.contains("<arg type=\"s\" direction=\"in\"/>"));
+        assert!(xml.contains("<method name=\"EchoState\">"));
+        assert!(xml.contains("<arg type=\"(usas)\" direction=\"in\"/>"));
+        assert!(xml.contains(
+            "<method name=\"EchoState2\"><arg type=\"u\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/><arg type=\"s\" direction=\"out\"/><arg type=\"as\" direction=\"out\"/>"
+        ));
+        assert!(xml.contains("<arg type=\"a{sv}\" direction=\"out\"/>"));
         assert!(xml.contains("<signal name=\"StatusChanged\">"));
     }
 
@@ -144,6 +184,115 @@ mod tests {
             Some(&HeaderField::Signature("u".to_owned()))
         );
         assert_eq!(reply.decode_body().unwrap(), [Value::UInt32(42)]);
+        bus.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn generated_dispatch_converts_custom_alljoyn_structs() {
+        let (client, mut server) = tokio::io::duplex(8192);
+        let bus = BusAttachment::new();
+        bus.connect_stream(client).await.unwrap();
+
+        let input = Value::Struct(vec![
+            Value::UInt32(17),
+            Value::String("active".to_owned()),
+            Value::Array {
+                element_type: alljoyn::SignatureType::String,
+                values: vec![Value::String("connected".to_owned())],
+            },
+        ]);
+        let call = call("EchoState", "(usas)", &[input.clone()]);
+        assert!(MacroService.dispatch_alljoyn(&bus, &call).await.unwrap());
+        let reply = read_message(&mut server).await.unwrap();
+        assert_eq!(
+            reply.field(8),
+            Some(&HeaderField::Signature("(usas)".to_owned()))
+        );
+        assert_eq!(reply.decode_body().unwrap(), [input]);
+        bus.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn generated_dispatch_uses_flat_signature_for_separate_arguments() {
+        let (client, mut server) = tokio::io::duplex(8192);
+        let bus = BusAttachment::new();
+        bus.connect_stream(client).await.unwrap();
+
+        let input = vec![
+            Value::UInt32(17),
+            Value::String("active".to_owned()),
+            Value::Array {
+                element_type: alljoyn::SignatureType::String,
+                values: vec![Value::String("connected".to_owned())],
+            },
+        ];
+        let call = call("EchoState2", "usas", &input);
+        assert!(MacroService.dispatch_alljoyn(&bus, &call).await.unwrap());
+        let reply = read_message(&mut server).await.unwrap();
+        assert_eq!(
+            reply.field(8),
+            Some(&HeaderField::Signature("usas".to_owned()))
+        );
+        assert_eq!(reply.decode_body().unwrap(), input);
+        bus.disconnect().await;
+    }
+
+    #[test]
+    fn derived_tuple_structs_round_trip_nested_values() {
+        let state = NestedState(
+            ServiceState {
+                count: 3,
+                label: "ready".to_owned(),
+                tags: vec!["service".to_owned()],
+            },
+            vec!["a".to_owned(), "b".to_owned()],
+        );
+        assert_eq!(
+            <NestedState as alljoyn::AllJoynValue>::signature(),
+            "((usas)as)"
+        );
+        let value = <NestedState as alljoyn::AllJoynValue>::into_value(state).unwrap();
+        assert_eq!(
+            <NestedState as alljoyn::AllJoynValue>::from_value(value).unwrap(),
+            NestedState(
+                ServiceState {
+                    count: 3,
+                    label: "ready".to_owned(),
+                    tags: vec!["service".to_owned()],
+                },
+                vec!["a".to_owned(), "b".to_owned()],
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn generated_dispatch_encodes_dictionary_variants() {
+        let (client, mut server) = tokio::io::duplex(8192);
+        let bus = BusAttachment::new();
+        bus.connect_stream(client).await.unwrap();
+
+        let call = call("GetMetadata", "", &[]);
+        let service = MacroService;
+        assert!(service.dispatch_alljoyn(&bus, &call).await.unwrap());
+        let reply = read_message(&mut server).await.unwrap();
+        assert_eq!(
+            reply.field(8),
+            Some(&HeaderField::Signature("a{sv}".to_owned()))
+        );
+        let body = reply.decode_body().unwrap();
+        let [Value::Array { values, .. }] = body.as_slice() else {
+            panic!("expected dictionary reply");
+        };
+        assert_eq!(
+            values,
+            &[Value::DictEntry(
+                Box::new(Value::String("ready".to_owned())),
+                Box::new(Value::Variant {
+                    signature: alljoyn::SignatureType::Boolean,
+                    value: Box::new(Value::Boolean(true)),
+                }),
+            )]
+        );
         bus.disconnect().await;
     }
 }

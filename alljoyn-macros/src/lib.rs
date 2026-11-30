@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::quote;
+use quote::{format_ident, quote};
 use syn::{
-    parse_macro_input, parse_quote, Attribute, FnArg, GenericArgument, ImplItem, ItemImpl,
-    ItemStruct, LitStr, Pat, PathArguments, ReturnType, Type,
+    parse_macro_input, parse_quote, Attribute, Data, DeriveInput, Fields, FnArg, GenericArgument,
+    ImplItem, ItemImpl, ItemStruct, LitStr, Pat, PathArguments, ReturnType, Type,
 };
 
 struct MemberOptions {
@@ -44,6 +44,136 @@ pub fn alljoyn_service_impl(_attributes: TokenStream, item: TokenStream) -> Toke
         Ok(expansion) => expansion.into(),
         Err(error) => error.to_compile_error().into(),
     }
+}
+
+#[proc_macro_derive(AllJoynValue)]
+pub fn derive_alljoyn_value(item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as DeriveInput);
+    match expand_alljoyn_value(input) {
+        Ok(expansion) => expansion.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+fn expand_alljoyn_value(input: DeriveInput) -> syn::Result<TokenStream2> {
+    let name = input.ident;
+    let fields = match input.data {
+        Data::Struct(structure) => structure.fields,
+        Data::Enum(_) => {
+            return Err(syn::Error::new_spanned(
+                name,
+                "AllJoynValue can only be derived for structs",
+            ))
+        }
+        Data::Union(_) => {
+            return Err(syn::Error::new_spanned(
+                name,
+                "AllJoynValue cannot be derived for unions",
+            ))
+        }
+    };
+
+    let (field_types, accesses, locals, construction) = match fields {
+        Fields::Named(fields) => {
+            let mut field_types = Vec::new();
+            let mut accesses = Vec::new();
+            let mut initializers = Vec::new();
+            for (index, field) in fields.named.into_iter().enumerate() {
+                let ident = field.ident.expect("named fields have identifiers");
+                let ty = field.ty;
+                let local = format_ident!("__alljoyn_field_{index}");
+                field_types.push(ty);
+                accesses.push(quote!(#ident));
+                initializers.push(quote!(#ident: #local));
+            }
+            let locals = (0..field_types.len())
+                .map(|index| format_ident!("__alljoyn_field_{index}"))
+                .collect::<Vec<_>>();
+            let construction = quote!(Self { #(#initializers),* });
+            (field_types, accesses, locals, construction)
+        }
+        Fields::Unnamed(fields) => {
+            let mut field_types = Vec::new();
+            let mut accesses = Vec::new();
+            for (index, field) in fields.unnamed.into_iter().enumerate() {
+                let index = syn::Index::from(index);
+                field_types.push(field.ty);
+                accesses.push(quote!(#index));
+            }
+            let locals = (0..field_types.len())
+                .map(|index| format_ident!("__alljoyn_field_{index}"))
+                .collect::<Vec<_>>();
+            let construction = quote!(Self(#(#locals),*));
+            (field_types, accesses, locals, construction)
+        }
+        Fields::Unit => {
+            return Err(syn::Error::new_spanned(
+                name,
+                "unit structs cannot be represented as AllJoyn structs",
+            ))
+        }
+    };
+
+    if field_types.is_empty() {
+        return Err(syn::Error::new_spanned(
+            name,
+            "AllJoyn structs must contain at least one field",
+        ));
+    }
+
+    let field_count = field_types.len();
+    let conversions = field_types.iter().zip(&locals).map(|(ty, local)| {
+            quote! {
+                let #local = <#ty as ::alljoyn::AllJoynValue>::from_value(
+                    __alljoyn_values.next().ok_or_else(|| "missing AllJoyn struct field".to_owned())?
+                )?;
+            }
+        }).collect::<Vec<_>>();
+    let signatures = field_types
+        .iter()
+        .map(|ty| quote!(<#ty as ::alljoyn::AllJoynValue>::signature()));
+    let values = field_types.iter().zip(&accesses).map(|(ty, access)| {
+        quote! {
+            <#ty as ::alljoyn::AllJoynValue>::into_value(self.#access)?
+        }
+    });
+
+    let mut generics = input.generics;
+    for ty in &field_types {
+        generics
+            .make_where_clause()
+            .predicates
+            .push(parse_quote!(#ty: ::alljoyn::AllJoynValue));
+    }
+    let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
+
+    Ok(quote! {
+        impl #impl_generics ::alljoyn::AllJoynValue for #name #type_generics #where_clause {
+            fn signature() -> ::std::string::String {
+                format!("({})", [#(#signatures),*].concat())
+            }
+
+            fn from_value(value: ::alljoyn::Value) -> Result<Self, ::std::string::String> {
+                let ::alljoyn::Value::Struct(__alljoyn_values) = value else {
+                    return Err("expected an AllJoyn struct".to_owned());
+                };
+                if __alljoyn_values.len() != #field_count {
+                    return Err(format!(
+                        "expected an AllJoyn struct with {} fields, received {}",
+                        #field_count,
+                        __alljoyn_values.len()
+                    ));
+                }
+                let mut __alljoyn_values = __alljoyn_values.into_iter();
+                #(#conversions)*
+                Ok(#construction)
+            }
+
+            fn into_value(self) -> Result<::alljoyn::Value, ::std::string::String> {
+                Ok(::alljoyn::Value::Struct(vec![#(#values),*]))
+            }
+        }
+    })
 }
 
 fn expand_service(attributes: TokenStream, structure: ItemStruct) -> syn::Result<TokenStream2> {
@@ -478,8 +608,9 @@ fn method_xml(method: &Method) -> TokenStream2 {
     quote! {
         xml.push_str(&format!("<method name=\"{}\">", #name));
         #(#input_arguments)*
-        let __output_signature = <#output_type as ::alljoyn::AllJoynOutput>::signature();
-        if !__output_signature.is_empty() {
+        let __output_signatures =
+            <#output_type as ::alljoyn::AllJoynOutput>::argument_signatures();
+        for __output_signature in __output_signatures {
             xml.push_str(&format!(
                 "<arg type=\"{}\" direction=\"out\"/>",
                 __output_signature

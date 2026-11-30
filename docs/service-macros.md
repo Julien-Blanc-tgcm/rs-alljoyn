@@ -77,19 +77,57 @@ L'exemple exécutable complet est
 cargo run --example macro_service -- 127.0.0.1:9955
 ```
 
-## Conversions de cette première version
+## Types pris en charge
 
 Les méthodes doivent être `async`, utiliser `&self`, et annoter chaque membre
 avec `#[alljoyn_method(interface = "...")]`. Un nom AllJoyn différent du nom
 Rust peut être donné avec `name = "..."`. Les types actuellement convertis sont
-`String`, `bool`, les entiers signés/non signés jusqu'à 64 bits, `f64` et
-`Vec<T>` homogène pour un type pris en charge.
+`String`, `bool`, `u8`, les entiers signés/non signés jusqu'à 64 bits, `f64`,
+`Vec<T>` homogène, ainsi que les dictionnaires `HashMap<K, V>` et
+`BTreeMap<K, V>`. Les clés de dictionnaire doivent être un type AllJoyn de base
+pris en charge (`u8`, `bool`, entiers, ou `String`). Les valeurs peuvent être
+des types composés, notamment des tableaux, structs et variants. Les clés
+dupliquées reçues sur le bus sont rejetées plutôt que perdues silencieusement
+dans la map Rust.
+
+Un struct Rust nommé ou tuple peut être converti en struct AllJoyn positionnel
+avec `#[derive(AllJoynValue)]`. L'ordre des champs détermine l'ordre des valeurs
+sur le fil ; chaque champ doit lui-même implémenter `AllJoynValue` :
+
+```rust,ignore
+use alljoyn::AllJoynValue;
+
+#[derive(AllJoynValue)]
+struct Position {
+    x: i32,
+    y: i32,
+}
+
+#[derive(AllJoynValue)]
+struct Snapshot(String, Vec<Position>);
+```
+
+`Position` utilise la signature `(ii)` et `Snapshot` la signature `(sa(ii))`.
+Les structs unitaires, les enums et les unions n'ont pas de représentation
+générée. Serde n'est pas nécessaire : ce derive produit directement la
+signature AllJoyn statique et les conversions correspondantes.
+
+`AllJoynVariant::new(value)` construit un variant typé ; `into_inner::<T>()`
+vérifie sa signature avant de convertir la valeur. Le wrapper s'utilise aussi
+comme valeur de dictionnaire, par exemple `HashMap<String, AllJoynVariant>` avec
+la signature `a{sv}`.
+
+Un tuple retourné par une méthode représente plusieurs arguments de sortie,
+dont les signatures sont concaténées. Ainsi, `Result<(u32, String, Vec<String>),
+String>` produit la signature de sortie `usas`. À l'inverse, un struct dérivé
+avec `AllJoynValue` reste une valeur AllJoyn unique, avec sa signature entre
+parenthèses, par exemple `(usas)`. Les retours-tuples de deux à huit valeurs
+sont pris en charge.
 
 Les signaux utilisent `#[alljoyn_signal(...)]` et génèrent un émetteur global
 qui prend `&BusAttachment` en second paramètre. Le corps de la fonction annotée
 est remplacé par le code d'émission ; il sert de déclaration de signature.
 
-Les dictionnaires, variants, structs Rust composés, signaux ciblés sur une
-session, et le dispatch concurrent/mutable restent à ajouter. Les méthodes
-retournant `Result<T, E>` envoient une erreur AllJoyn si `E` implémente
-`Display`.
+Les signaux ciblés sur une session et le dispatch concurrent/mutable restent à
+ajouter. Les méthodes retournant `Result<T, E>` envoient une erreur AllJoyn si
+`E` implémente `Display`.

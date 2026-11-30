@@ -9,7 +9,7 @@ mod router;
 mod service;
 mod service_value;
 
-pub use alljoyn_macros::{alljoyn_service, alljoyn_service_impl};
+pub use alljoyn_macros::{alljoyn_service, alljoyn_service_impl, AllJoynValue};
 pub use body::{parse_signature, SignatureType, Value};
 pub use bus::{
     AboutAnnouncement, AboutAnnouncementReceiver, AboutObjectDescription, BusAttachment, BusError,
@@ -23,4 +23,4 @@ pub use message::{Endian, HeaderField, Message, MessageType};
 pub use parser::{read_message, DecodeError, MessageDecoder, DEFAULT_MAX_MESSAGE_SIZE};
 pub use router::{Router, RouterError, RouterEvent};
 pub use service::ServiceRegistration;
-pub use service_value::{AllJoynOutput, AllJoynValue};
+pub use service_value::{AllJoynDictKey, AllJoynOutput, AllJoynValue, AllJoynVariant};
