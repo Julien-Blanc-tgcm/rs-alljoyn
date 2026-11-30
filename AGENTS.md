@@ -13,9 +13,19 @@ protocolaire et rester couverts par des tests ciblés.
 - `alljoyn-wire/` : crate de base avec le framing des messages, les en-têtes,
   signatures et valeurs wire (`message`, `body`, `encoder`, `parser`) et les
   primitives d'authentification TCP (`auth`) ; réexporté par `alljoyn`.
+  Tout code partagé de framing/encodage entre client et routeur va ici plutôt
+  qu'en duplication.
 - `alljoyn-router/` : routeur AllJoyn en développement incrémental (librairie
   et binaire daemon) ; le MVP déplacé depuis `src/router.rs` y sert de base,
-  et il est réexporté par `alljoyn` pour compatibilité.
+  et il est réexporté par `alljoyn` pour compatibilité. Servi aujourd'hui :
+  noms well-known (sémantique D-Bus complète avec files d'attente),
+  découverte (`AdvertiseName`/`FindAdvertisedName` avec rejeu), match rules
+  (`AddMatch`/`RemoveMatch` évaluées contre les signaux non globaux) et cache
+  sessionless (FIFO de 128 messages rejoué sur `AddMatch` avec
+  `sessionless='t'`). Modules : `lib.rs` (routage), `names.rs` (table de
+  noms), `standard.rs` (services de bus), `matches.rs` (règles). Voir
+  `docs/router.md` et `alljoyn-router/README.md`. Un guide dédié est
+  disponible dans `docs/router.md`.
 - `src/bus.rs` : connexion Tokio, appels/réponses, découverte, annonces About,
   sessions, signaux, proxy, gestion des tâches réseau et erreurs distantes.
 - `src/service.rs`, `src/service_value.rs` : enregistrement de services,
@@ -62,6 +72,13 @@ protocolaire et rester couverts par des tests ciblés.
   perdre les détails reçus du pair.
 - Les tests de `tests/router_live.rs` sont ignorés par défaut car ils nécessitent
   un routeur externe.
+- Dans `alljoyn-router`, ne jamais maintenir un garde `Mutex` à travers un
+  `lock().await` imbriqué sur une autre table dans la même expression : lier
+  chaque garde à une variable locale, sinon deadlock.
+- Le cache sessionless du routeur (capacité 128) n'a pas d'éviction à la
+  déconnexion de l'émetteur : une annonce périmée peut être rejouée ; les
+  clients vérifient la joignabilité. Les clés `argN` des match rules sont
+  ignorées et les signaux rejoués gardent leur serial d'origine.
 
 ## Vérifications
 

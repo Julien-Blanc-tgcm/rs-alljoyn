@@ -3,8 +3,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Request-name flag: the current owner allows its name to be stolen by a
+/// request carrying `REPLACE_EXISTING`.
 pub(crate) const ALLOW_REPLACEMENT: u32 = 0x1;
+/// Request-name flag: replace the current owner if it allows replacement.
 pub(crate) const REPLACE_EXISTING: u32 = 0x2;
+/// Request-name flag: fail with `REQUEST_EXISTS` instead of queueing when the
+/// name is already owned.
 pub(crate) const DO_NOT_QUEUE: u32 = 0x4;
 
 pub(crate) const REQUEST_PRIMARY_OWNER: u32 = 1;
@@ -34,6 +39,13 @@ struct QueuedRequest {
 }
 
 #[derive(Debug, Default)]
+/// State of well-known names on the bus: current owners, request queues and
+/// discovery subscriptions.
+///
+/// The table is keyed by well-known name and tracks one owner per name, with
+/// the D-Bus request-name semantics (replacement, queueing). Advertisements
+/// and name-prefix subscriptions are stored alongside so the router can emit
+/// `FoundAdvertisedName` / `LostAdvertisedName` signals.
 pub(crate) struct NameTable {
     names: HashMap<String, NameEntry>,
     queues: HashMap<String, VecDeque<QueuedRequest>>,
@@ -45,6 +57,10 @@ impl NameTable {
         Self::default()
     }
 
+    /// Applies a `RequestName` from `client` for `name` with the D-Bus request
+    /// flags. Returns the reply code, plus the advertised transport if the
+    /// operation stole or released a name that was being advertised (the
+    /// caller must then emit `LostAdvertisedName`).
     pub(crate) fn request(&mut self, name: &str, flags: u32, client: &str) -> (u32, Option<u16>) {
         if let Some(entry) = self.names.get_mut(name) {
             if entry.owner == client {
@@ -96,6 +112,9 @@ impl NameTable {
         }
     }
 
+    /// Applies a `ReleaseName` from `client`. Returns the reply code, plus the
+    /// advertised transport if a name being advertised was released; the next
+    /// queued requester, if any, is promoted to owner.
     pub(crate) fn release(&mut self, name: &str, client: &str) -> (u32, Option<u16>) {
         match self.names.get(name) {
             Some(entry) if entry.owner == client => {
@@ -109,6 +128,9 @@ impl NameTable {
         }
     }
 
+    /// Promotes the next queued requester of `name` to owner. The promoted
+    /// client loses its `REPLACE_EXISTING` flag: it must re-request with the
+    /// flag to be stealable again.
     fn promote_waiter(&mut self, name: &str) {
         let request = self
             .queues
@@ -129,14 +151,18 @@ impl NameTable {
         }
     }
 
+    /// Returns the unique name owning `name`, if any.
     pub(crate) fn owner(&self, name: &str) -> Option<&str> {
         self.names.get(name).map(|entry| entry.owner.as_str())
     }
 
+    /// Whether `name` currently has an owner.
     pub(crate) fn has_owner(&self, name: &str) -> bool {
         self.names.contains_key(name)
     }
 
+    /// Builds the `ListNames` reply: well-known names, the client-provided
+    /// unique names, and the router's own bus services, sorted and deduplicated.
     pub(crate) fn list(&self, unique_names: impl Iterator<Item = String>) -> Vec<String> {
         let mut names: Vec<String> = self.names.keys().cloned().collect();
         names.extend(unique_names);
@@ -147,6 +173,8 @@ impl NameTable {
         names
     }
 
+    /// Records an `AdvertiseName` from `client` for `name`, which it must own.
+    /// The transport is reported in discovery signals.
     pub(crate) fn advertise(
         &mut self,
         name: &str,
@@ -163,6 +191,8 @@ impl NameTable {
         }
     }
 
+    /// Cancels an `AdvertiseName`; returns the transport that was advertised,
+    /// or `None` when `client` does not own an advertisement for `name`.
     pub(crate) fn cancel_advertise(&mut self, name: &str, client: &str) -> Option<u16> {
         self.names
             .get_mut(name)
@@ -170,6 +200,8 @@ impl NameTable {
             .and_then(|entry| entry.advertised_transport.take())
     }
 
+    /// Registers a `FindAdvertisedName` subscription. Returns `true` when the
+    /// same client already subscribed to the same prefix.
     pub(crate) fn find(&mut self, prefix: &str, client: &str) -> bool {
         !self
             .finders
@@ -178,12 +210,17 @@ impl NameTable {
             .insert(prefix.to_owned())
     }
 
+    /// Removes a `FindAdvertisedName` subscription. Returns `true` when the
+    /// subscription existed and was removed.
     pub(crate) fn cancel_find(&mut self, prefix: &str, client: &str) -> bool {
         self.finders
             .get_mut(client)
             .is_some_and(|prefixes| prefixes.remove(prefix))
     }
 
+    /// Currently advertised names matching a discovery prefix, sorted, with
+    /// their transports. Used to replay existing advertisements when a client
+    /// starts discovering.
     pub(crate) fn advertised_matching_prefix(&self, prefix: &str) -> Vec<(String, u16)> {
         let mut matches: Vec<_> = self
             .names
@@ -199,6 +236,10 @@ impl NameTable {
         matches
     }
 
+    /// Discovery subscriptions matching `name`, sorted by (client, prefix).
+    /// Each returned pair identifies who must receive a
+    /// `FoundAdvertisedName` / `LostAdvertisedName` signal and with which
+    /// prefix as third argument.
     pub(crate) fn matching_finders(&self, name: &str) -> Vec<(String, String)> {
         let mut finders: Vec<(String, String)> = self
             .finders
@@ -214,6 +255,10 @@ impl NameTable {
         finders
     }
 
+    /// Cleans up every registration of a disconnecting client: owned names,
+    /// queued requests and discovery subscriptions. Returns the names it was
+    /// advertising with their transports, so the router can report
+    /// `LostAdvertisedName` to the remaining finders.
     pub(crate) fn remove_client(&mut self, client: &str) -> Vec<(String, u16)> {
         let mut lost: Vec<(String, u16)> = Vec::new();
         self.names.retain(|name, entry| {
@@ -237,12 +282,16 @@ impl NameTable {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Result of an `AdvertiseName` request.
 pub(crate) enum AdvertiseOutcome {
     Success,
     NotOwner,
     Unknown,
 }
 
+/// Whether `name` is a syntactically valid well-known name: at least two
+/// dot-separated segments of `[A-Za-z0-9_]`, no leading digit, and never a
+/// unique name (which starts with `:`).
 pub(crate) fn is_valid_well_known_name(name: &str) -> bool {
     if name.is_empty() || name.starts_with(':') {
         return false;
