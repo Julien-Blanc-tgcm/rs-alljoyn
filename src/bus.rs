@@ -366,6 +366,10 @@ pub struct SessionPortReceiver<'a> {
 
 impl SessionPortReceiver<'_> {
     /// Receives join requests and successful joins for this bound port.
+    ///
+    /// Handle `JoinRequested` here. `BusAttachment::receive()` filters the
+    /// same `AcceptSession` call so an application dispatcher cannot reply to
+    /// it a second time.
     pub async fn recv(&mut self) -> Result<SessionPortEvent, BusError> {
         loop {
             if *self.closed.borrow() {
@@ -737,7 +741,11 @@ impl BusAttachment {
         }
     }
 
-    /// Subscribes to unsolicited messages and replies without a matching pending call.
+    /// Subscribes to all unsolicited messages and replies without a matching
+    /// pending call, including session-port control messages.
+    ///
+    /// Prefer `receive()` for application dispatch; it omits `AcceptSession`
+    /// calls handled through `SessionPortReceiver`.
     pub fn subscribe(&self) -> broadcast::Receiver<Message> {
         self.inner.incoming.subscribe()
     }
@@ -1229,7 +1237,10 @@ impl BusAttachment {
         parse_empty_method_reply(self.call(bus_daemon_call("RemoveMatch", "s", body)).await?)
     }
 
-    /// Receives the next unsolicited message or unmatched reply.
+    /// Receives the next application message or unmatched reply.
+    ///
+    /// Session-port control calls such as `AcceptSession` are delivered through
+    /// `SessionPortReceiver` and are not returned here.
     pub async fn receive(&self) -> Result<Message, BusError> {
         if !self.is_connected() {
             return Err(self.disconnected_error());
@@ -1242,10 +1253,14 @@ impl BusAttachment {
             }
             tokio::select! {
                 message = incoming.recv() => {
-                    return message.map_err(|error| match error {
+                    let message = message.map_err(|error| match error {
                         broadcast::error::RecvError::Lagged(count) => BusError::IncomingLagged(count),
                         broadcast::error::RecvError::Closed => BusError::IncomingClosed,
-                    });
+                    })?;
+                    if is_session_accept_call(&message) {
+                        continue;
+                    }
+                    return Ok(message);
                 }
                 changed = closed.changed() => {
                     if changed.is_err() || *closed.borrow() {
@@ -1893,6 +1908,23 @@ fn parse_session_port_event(
         }
         _ => Ok(None),
     }
+}
+
+fn is_session_accept_call(message: &Message) -> bool {
+    message.message_type == MessageType::MethodCall
+        && matches!(
+            message.field(1),
+            Some(HeaderField::Path(path)) if path == "/org/alljoyn/Bus/Peer"
+        )
+        && matches!(
+            message.field(2),
+            Some(HeaderField::Interface(interface))
+                if interface == "org.alljoyn.Bus.Peer.Session"
+        )
+        && matches!(
+            message.field(3),
+            Some(HeaderField::Member(member)) if member == "AcceptSession"
+        )
 }
 
 fn decode_session_options(value: &crate::Value) -> Result<SessionOptions, BusError> {
@@ -3033,6 +3065,56 @@ mod tests {
         server.write_all(&signal.encode().unwrap()).await.unwrap();
         let received = attachment.receive().await.unwrap();
         assert_eq!(received.serial, signal.serial);
+        attachment.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn receive_skips_accept_session_calls_owned_by_session_receiver() {
+        let (client, mut server) = tokio::io::duplex(8192);
+        let attachment = BusAttachment::new();
+        attachment.connect_stream(client).await.unwrap();
+
+        let accept_session = Message {
+            endian: Endian::Little,
+            message_type: MessageType::MethodCall,
+            flags: 0,
+            version: 1,
+            serial: 10,
+            fields: vec![
+                HeaderField::Path("/org/alljoyn/Bus/Peer".to_owned()),
+                HeaderField::Interface("org.alljoyn.Bus.Peer.Session".to_owned()),
+                HeaderField::Member("AcceptSession".to_owned()),
+            ],
+            body: Vec::new(),
+        };
+        let application_call = Message {
+            endian: Endian::Little,
+            message_type: MessageType::MethodCall,
+            flags: 0,
+            version: 1,
+            serial: 11,
+            fields: vec![
+                HeaderField::Path("/org/example/Service".to_owned()),
+                HeaderField::Interface("org.example.Service".to_owned()),
+                HeaderField::Member("Echo".to_owned()),
+            ],
+            body: Vec::new(),
+        };
+        let (close_server, keep_server_open) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            for message in [accept_session, application_call] {
+                server.write_all(&message.encode().unwrap()).await.unwrap();
+            }
+            let _ = keep_server_open.await;
+        });
+
+        let received = attachment.receive().await.unwrap();
+        assert_eq!(
+            received.field(3),
+            Some(&HeaderField::Member("Echo".to_owned()))
+        );
+        close_server.send(()).unwrap();
+        server_task.await.unwrap();
         attachment.disconnect().await;
     }
 

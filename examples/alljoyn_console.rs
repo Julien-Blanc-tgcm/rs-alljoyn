@@ -1,0 +1,1025 @@
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    io::{self, Write},
+};
+
+use alljoyn::{
+    parse_signature, AboutAnnouncement, BusAttachment, BusError, DiscoveryEvent,
+    FindAdvertisedNameReply, SignatureType, Value,
+};
+use quick_xml::{
+    events::{BytesStart, Event},
+    Reader,
+};
+use serde_json::{json, Map, Number, Value as JsonValue};
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+struct Service {
+    announcement: AboutAnnouncement,
+    advertised_names: HashSet<String>,
+    session_id: Option<u32>,
+    objects: Vec<RemoteObject>,
+}
+
+struct RemoteObject {
+    path: String,
+    methods: Vec<RemoteMethod>,
+}
+
+struct RemoteMethod {
+    interface: String,
+    name: String,
+    input_signature: String,
+    input_types: Vec<SignatureType>,
+    output_signature: String,
+    output_types: Vec<SignatureType>,
+}
+
+struct MethodBuilder {
+    interface: String,
+    name: String,
+    input_signature: String,
+    input_types: Vec<SignatureType>,
+    output_signature: String,
+    output_types: Vec<SignatureType>,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let address = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "127.0.0.1:9955".to_owned());
+    let bus = BusAttachment::new();
+    bus.connect_tcp(address.as_str()).await?;
+
+    let mut announcements = bus.subscribe_about_announcements();
+    bus.who_implements().await?;
+    let (discovery_reply, mut discovery) = bus.find_advertised_name("").await?;
+    if !matches!(
+        discovery_reply,
+        FindAdvertisedNameReply::Success | FindAdvertisedNameReply::AlreadyDiscovering
+    ) {
+        let _ = bus.cancel_who_implements().await;
+        bus.disconnect().await;
+        return Err(io::Error::other(format!(
+            "router could not start service discovery: {discovery_reply:?}"
+        ))
+        .into());
+    }
+
+    println!("Connected to AllJoyn router at {address}.");
+    println!("Type 'help' for commands. About announcements populate the service list.");
+    let input = BufReader::new(tokio::io::stdin());
+    let mut lines = input.lines();
+    let mut services = Vec::<Service>::new();
+    let result = run_console(
+        &bus,
+        &mut lines,
+        &mut announcements,
+        &mut discovery,
+        &mut services,
+    )
+    .await;
+
+    let cancel_discovery = bus.cancel_find_advertised_name("").await;
+    let cancel_about = bus.cancel_who_implements().await;
+    bus.disconnect().await;
+    result?;
+    cancel_discovery?;
+    cancel_about?;
+    Ok(())
+}
+
+async fn run_console(
+    bus: &BusAttachment,
+    lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
+    announcements: &mut alljoyn::AboutAnnouncementReceiver,
+    discovery: &mut alljoyn::DiscoveryReceiver,
+    services: &mut Vec<Service>,
+) -> Result<(), Box<dyn Error>> {
+    let mut name_owners = HashMap::<String, String>::new();
+    let mut owner_names = HashMap::<String, HashSet<String>>::new();
+    let mut pending_announcements = Vec::<AboutAnnouncement>::new();
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+
+    loop {
+        print!("alljoyn> ");
+        io::stdout().flush()?;
+        tokio::select! {
+            line = lines.next_line() => {
+                match line? {
+                    Some(line) => {
+                        if !handle_command(bus, &line, services).await {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            announcement = announcements.recv() => {
+                let announcement = announcement?;
+                if let Some(names) = owner_names.get(&announcement.sender) {
+                    register_service(announcement, names, services);
+                } else if !pending_announcements
+                    .iter()
+                    .any(|pending| pending.sender == announcement.sender)
+                {
+                    println!(
+                        "\nReceived About announcement from {}; waiting for its advertised name.",
+                        announcement.sender
+                    );
+                    pending_announcements.push(announcement);
+                }
+            }
+            event = discovery.recv() => {
+                match event? {
+                    DiscoveryEvent::FoundAdvertisedName { name, .. } => {
+                        match get_name_owner(bus, &name).await {
+                            Ok(owner) => {
+                                println!("\nFound advertised name {name} (owner {owner}).");
+                                name_owners.insert(name.clone(), owner.clone());
+                                let names = owner_names.entry(owner.clone()).or_default();
+                                names.insert(name.clone());
+                                for service in services.iter_mut() {
+                                    if service.announcement.sender == owner {
+                                        service.advertised_names.insert(name.clone());
+                                    }
+                                }
+                                let mut remaining = Vec::new();
+                                for announcement in pending_announcements.drain(..) {
+                                    if announcement.sender == owner {
+                                        register_service(
+                                            announcement,
+                                            names,
+                                            services,
+                                        );
+                                    } else {
+                                        remaining.push(announcement);
+                                    }
+                                }
+                                pending_announcements = remaining;
+                            }
+                            Err(BusError::RemoteError(error))
+                                if error == "org.freedesktop.DBus.Error.NameHasNoOwner" =>
+                            {
+                                println!("\nIgnoring stale advertised name {name}.");
+                            }
+                            Err(error) => {
+                                eprintln!("\nCould not resolve advertised name {name}: {error}");
+                            }
+                        }
+                    }
+                    DiscoveryEvent::LostAdvertisedName { name, .. } => {
+                        println!("\nLost advertised name {name}.");
+                        if let Some(owner) = name_owners.remove(&name) {
+                            let mut owner_no_longer_advertises = false;
+                            if let Some(names) = owner_names.get_mut(&owner) {
+                                names.remove(&name);
+                                owner_no_longer_advertises = names.is_empty();
+                            }
+                            for service in services.iter_mut() {
+                                if service.announcement.sender == owner {
+                                    service.advertised_names.remove(&name);
+                                }
+                            }
+                            if owner_no_longer_advertises {
+                                owner_names.remove(&owner);
+                                pending_announcements.retain(|pending| pending.sender != owner);
+                            }
+                        }
+                    }
+                }
+            }
+            result = &mut ctrl_c => {
+                result?;
+                println!();
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_command(bus: &BusAttachment, line: &str, services: &mut [Service]) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut words = trimmed.split_whitespace();
+    match words.next().unwrap_or_default() {
+        "help" => print_help(),
+        "list" => list_services(services),
+        "inspect" | "methods" => match words.next().and_then(|index| index.parse::<usize>().ok()) {
+            Some(index) if index > 0 && index <= services.len() => {
+                inspect_service(bus, &mut services[index - 1]).await;
+            }
+            _ => eprintln!("Usage: inspect <service-number>"),
+        },
+        "call" => {
+            if let Err(error) = call_command(bus, trimmed, services).await {
+                eprintln!("Call failed: {error}");
+            }
+        }
+        "quit" | "exit" => return false,
+        command => eprintln!("Unknown command {command:?}. Type 'help' for help."),
+    }
+    true
+}
+
+fn print_help() {
+    println!(
+        "Commands:\n\
+         list\n\
+         inspect <service-number>\n\
+         call <service-number> <object-path> <interface.method> [JSON-argument-array]\n\
+         help\n\
+         quit"
+    );
+    println!(
+        "Examples:\n\
+         inspect 1\n\
+         call 1 /org/example/Service org.example.Service.Echo [\"hello\"]"
+    );
+}
+
+fn list_services(services: &[Service]) {
+    if services.is_empty() {
+        println!("No About announcements received yet.");
+        return;
+    }
+    for (index, service) in services.iter().enumerate() {
+        println!(
+            "{}. {} (session port {}, {}, advertised as {})",
+            index + 1,
+            service.announcement.sender,
+            service.announcement.session_port,
+            if service.session_id.is_some() {
+                "session joined"
+            } else {
+                "not joined"
+            },
+            service
+                .advertised_names
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for object in &service.announcement.objects {
+            println!("   {}: {}", object.path, object.interfaces.join(", "));
+        }
+    }
+}
+
+async fn inspect_service(bus: &BusAttachment, service: &mut Service) {
+    if service.session_id.is_none() {
+        match service_is_active(bus, service).await {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!(
+                    "Service {} no longer owns an advertised name; wait for a fresh discovery event.",
+                    service.announcement.sender
+                );
+                return;
+            }
+            Err(error) => {
+                eprintln!(
+                    "Could not verify service {} before joining: {error}",
+                    service.announcement.sender
+                );
+                return;
+            }
+        }
+        match bus
+            .join_session(
+                &service.announcement.sender,
+                service.announcement.session_port,
+            )
+            .await
+        {
+            Ok(session_id) => {
+                println!(
+                    "Joined {} with session {session_id}.",
+                    service.announcement.sender
+                );
+                service.session_id = Some(session_id);
+            }
+            Err(error) => {
+                eprintln!("Could not join {}: {error}", service.announcement.sender);
+                return;
+            }
+        }
+    }
+
+    let session_id = service.session_id.expect("session was just established");
+    for object in &mut service.objects {
+        match bus
+            .proxy_object(&service.announcement.sender, &object.path)
+            .with_session_id(session_id)
+            .introspect()
+            .await
+        {
+            Ok(xml) => match parse_introspection(&xml) {
+                Ok(methods) => {
+                    object.methods = methods;
+                    println!("Methods at {}:", object.path);
+                    if object.methods.is_empty() {
+                        println!("  (no methods found)");
+                    }
+                    for method in &object.methods {
+                        println!(
+                            "  {}.{}({}) -> {}",
+                            method.interface,
+                            method.name,
+                            method.input_signature,
+                            method.output_signature
+                        );
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Could not parse introspection at {}: {error}", object.path)
+                }
+            },
+            Err(error) => eprintln!("Introspection failed at {}: {error}", object.path),
+        }
+    }
+}
+
+fn register_service(
+    announcement: AboutAnnouncement,
+    advertised_names: &HashSet<String>,
+    services: &mut Vec<Service>,
+) {
+    if let Some(service) = services
+        .iter_mut()
+        .find(|service| service.announcement.sender == announcement.sender)
+    {
+        service
+            .advertised_names
+            .extend(advertised_names.iter().cloned());
+        return;
+    }
+    println!(
+        "\nDiscovered {} (session port {}).",
+        announcement.sender, announcement.session_port
+    );
+    services.push(Service {
+        objects: announcement
+            .objects
+            .iter()
+            .map(|object| RemoteObject {
+                path: object.path.clone(),
+                methods: Vec::new(),
+            })
+            .collect(),
+        announcement,
+        advertised_names: advertised_names.clone(),
+        session_id: None,
+    });
+}
+
+async fn service_is_active(bus: &BusAttachment, service: &Service) -> Result<bool, BusError> {
+    for advertised_name in &service.advertised_names {
+        match get_name_owner(bus, advertised_name).await {
+            Ok(owner) if owner == service.announcement.sender => return Ok(true),
+            Ok(_) => {}
+            Err(BusError::RemoteError(error))
+                if error == "org.freedesktop.DBus.Error.NameHasNoOwner" => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+async fn get_name_owner(bus: &BusAttachment, name: &str) -> Result<String, BusError> {
+    let owner = bus
+        .proxy_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
+        .call_method(
+            "org.freedesktop.DBus",
+            "GetNameOwner",
+            "s",
+            &[Value::String(name.to_owned())],
+        )
+        .await?;
+    let [Value::String(owner)] = owner.as_slice() else {
+        return Err(BusError::InvalidRouterReply(
+            "GetNameOwner returned an unexpected reply",
+        ));
+    };
+    Ok(owner.clone())
+}
+
+async fn call_command(bus: &BusAttachment, line: &str, services: &[Service]) -> Result<(), String> {
+    let mut cursor = 0;
+    let _command = take_token(line, &mut cursor).ok_or_else(|| "expected 'call'".to_owned())?;
+    let service_index = take_token(line, &mut cursor)
+        .ok_or_else(|| "missing service number".to_owned())?
+        .parse::<usize>()
+        .map_err(|_| "service number must be an integer".to_owned())?;
+    let path = take_token(line, &mut cursor).ok_or_else(|| "missing object path".to_owned())?;
+    let full_method = take_token(line, &mut cursor)
+        .ok_or_else(|| "missing method; expected <interface.method>".to_owned())?;
+    let json_arguments = line[cursor..].trim();
+
+    let service = services
+        .get(
+            service_index
+                .checked_sub(1)
+                .ok_or_else(|| "service numbers start at 1".to_owned())?,
+        )
+        .ok_or_else(|| format!("no service numbered {service_index}"))?;
+    let session_id = service
+        .session_id
+        .ok_or_else(|| "inspect this service first to join its session".to_owned())?;
+    let object = service
+        .objects
+        .iter()
+        .find(|object| object.path == path)
+        .ok_or_else(|| format!("service does not announce object path {path}"))?;
+    let (interface, method_name) = full_method
+        .rsplit_once('.')
+        .ok_or_else(|| "method must be written as <interface.method>".to_owned())?;
+    let method = object
+        .methods
+        .iter()
+        .find(|method| method.interface == interface && method.name == method_name)
+        .ok_or_else(|| format!("method {full_method} was not found; inspect the service first"))?;
+
+    let json_arguments = if json_arguments.is_empty() {
+        JsonValue::Array(Vec::new())
+    } else {
+        serde_json::from_str(json_arguments)
+            .map_err(|error| format!("invalid JSON argument array: {error}"))?
+    };
+    let JsonValue::Array(arguments) = json_arguments else {
+        return Err("method arguments must be a JSON array".to_owned());
+    };
+    if arguments.len() != method.input_types.len() {
+        return Err(format!(
+            "method expects {} arguments, received {}",
+            method.input_types.len(),
+            arguments.len()
+        ));
+    }
+    let values = method
+        .input_types
+        .iter()
+        .zip(&arguments)
+        .map(|(ty, argument)| json_to_value(ty, argument))
+        .collect::<Result<Vec<_>, _>>()?;
+    let reply = bus
+        .proxy_object(&service.announcement.sender, path)
+        .with_session_id(session_id)
+        .call_method(interface, method_name, &method.input_signature, &values)
+        .await
+        .map_err(|error| error.to_string())?;
+    if reply.len() != method.output_types.len() {
+        return Err(format!(
+            "method signature declares {} outputs but router returned {}",
+            method.output_types.len(),
+            reply.len()
+        ));
+    }
+    let output = reply
+        .iter()
+        .map(value_to_json)
+        .collect::<Result<Vec<_>, _>>()?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&JsonValue::Array(output)).unwrap()
+    );
+    Ok(())
+}
+
+fn take_token<'a>(input: &'a str, cursor: &mut usize) -> Option<&'a str> {
+    let remaining = &input[*cursor..];
+    let start = remaining.find(|character: char| !character.is_whitespace())?;
+    let token_start = *cursor + start;
+    let token_end = input[token_start..]
+        .find(char::is_whitespace)
+        .map(|offset| token_start + offset)
+        .unwrap_or(input.len());
+    *cursor = token_end;
+    Some(&input[token_start..token_end])
+}
+
+fn parse_introspection(xml: &str) -> Result<Vec<RemoteMethod>, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut interface = None::<String>;
+    let mut method = None::<MethodBuilder>;
+    let mut methods = Vec::new();
+
+    loop {
+        match reader.read_event().map_err(|error| error.to_string())? {
+            Event::Start(element) => match element.name().as_ref() {
+                b"interface" => {
+                    interface = attribute(&element, b"name", &reader)?;
+                }
+                b"method" => {
+                    if let Some(interface) = &interface {
+                        if let Some(name) = attribute(&element, b"name", &reader)? {
+                            method = Some(MethodBuilder {
+                                interface: interface.clone(),
+                                name,
+                                input_signature: String::new(),
+                                input_types: Vec::new(),
+                                output_signature: String::new(),
+                                output_types: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                b"arg" => {
+                    if let Some(method) = &mut method {
+                        add_argument(method, &element, &reader)?;
+                    }
+                }
+                _ => {}
+            },
+            Event::Empty(element) if element.name().as_ref() == b"arg" => {
+                if let Some(method) = &mut method {
+                    add_argument(method, &element, &reader)?;
+                }
+            }
+            Event::End(element) => match element.name().as_ref() {
+                b"method" => {
+                    if let Some(method) = method.take() {
+                        methods.push(RemoteMethod {
+                            interface: method.interface,
+                            name: method.name,
+                            input_signature: method.input_signature,
+                            input_types: method.input_types,
+                            output_signature: method.output_signature,
+                            output_types: method.output_types,
+                        });
+                    }
+                }
+                b"interface" => interface = None,
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(methods)
+}
+
+fn attribute(
+    element: &BytesStart<'_>,
+    name: &[u8],
+    reader: &Reader<&[u8]>,
+) -> Result<Option<String>, String> {
+    for attribute in element.attributes() {
+        let attribute = attribute.map_err(|error| error.to_string())?;
+        if attribute.key.as_ref() == name {
+            return attribute
+                .decode_and_unescape_value(reader.decoder())
+                .map(|value| Some(value.into_owned()))
+                .map_err(|error| error.to_string());
+        }
+    }
+    Ok(None)
+}
+
+fn add_argument(
+    method: &mut MethodBuilder,
+    element: &BytesStart<'_>,
+    reader: &Reader<&[u8]>,
+) -> Result<(), String> {
+    let Some(signature) = attribute(element, b"type", reader)? else {
+        return Err(format!(
+            "argument in {}.{} has no type",
+            method.interface, method.name
+        ));
+    };
+    let mut types = parse_signature(&signature).map_err(|error| error.to_string())?;
+    if types.len() != 1 {
+        return Err(format!("invalid introspection argument type {signature:?}"));
+    }
+    let ty = types.remove(0);
+    if attribute(element, b"direction", reader)?.as_deref() == Some("out") {
+        method.output_signature.push_str(&signature);
+        method.output_types.push(ty);
+    } else {
+        method.input_signature.push_str(&signature);
+        method.input_types.push(ty);
+    }
+    Ok(())
+}
+
+fn json_to_value(ty: &SignatureType, json: &JsonValue) -> Result<Value, String> {
+    match ty {
+        SignatureType::Byte => json
+            .as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .map(Value::Byte)
+            .ok_or_else(|| "expected an unsigned 8-bit integer".to_owned()),
+        SignatureType::Boolean => json
+            .as_bool()
+            .map(Value::Boolean)
+            .ok_or_else(|| "expected a boolean".to_owned()),
+        SignatureType::Int16 => json
+            .as_i64()
+            .and_then(|value| i16::try_from(value).ok())
+            .map(Value::Int16)
+            .ok_or_else(|| "expected a signed 16-bit integer".to_owned()),
+        SignatureType::UInt16 => json
+            .as_u64()
+            .and_then(|value| u16::try_from(value).ok())
+            .map(Value::UInt16)
+            .ok_or_else(|| "expected an unsigned 16-bit integer".to_owned()),
+        SignatureType::Int32 => json
+            .as_i64()
+            .and_then(|value| i32::try_from(value).ok())
+            .map(Value::Int32)
+            .ok_or_else(|| "expected a signed 32-bit integer".to_owned()),
+        SignatureType::UInt32 => json
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .map(Value::UInt32)
+            .ok_or_else(|| "expected an unsigned 32-bit integer".to_owned()),
+        SignatureType::Int64 => json
+            .as_i64()
+            .map(Value::Int64)
+            .ok_or_else(|| "expected a signed 64-bit integer".to_owned()),
+        SignatureType::UInt64 => json
+            .as_u64()
+            .map(Value::UInt64)
+            .ok_or_else(|| "expected an unsigned 64-bit integer".to_owned()),
+        SignatureType::Double => json
+            .as_f64()
+            .map(Value::Double)
+            .ok_or_else(|| "expected a number".to_owned()),
+        SignatureType::String => json
+            .as_str()
+            .map(|value| Value::String(value.to_owned()))
+            .ok_or_else(|| "expected a string".to_owned()),
+        SignatureType::ObjectPath => json
+            .as_str()
+            .map(|value| Value::ObjectPath(value.to_owned()))
+            .ok_or_else(|| "expected an object-path string".to_owned()),
+        SignatureType::Signature => json
+            .as_str()
+            .map(|value| Value::Signature(value.to_owned()))
+            .ok_or_else(|| "expected a signature string".to_owned()),
+        SignatureType::Handle => json
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .map(Value::Handle)
+            .ok_or_else(|| "expected an unsigned 32-bit handle".to_owned()),
+        SignatureType::Array(element_type) => {
+            if let SignatureType::DictEntry(key_type, value_type) = element_type.as_ref() {
+                json_to_dictionary(key_type, value_type, json)
+            } else {
+                let JsonValue::Array(values) = json else {
+                    return Err("expected a JSON array".to_owned());
+                };
+                Ok(Value::Array {
+                    element_type: element_type.as_ref().clone(),
+                    values: values
+                        .iter()
+                        .map(|value| json_to_value(element_type, value))
+                        .collect::<Result<Vec<_>, _>>()?,
+                })
+            }
+        }
+        SignatureType::Struct(fields) => {
+            let JsonValue::Array(values) = json else {
+                return Err("expected a JSON array for the struct".to_owned());
+            };
+            if fields.len() != values.len() {
+                return Err(format!(
+                    "struct expects {} fields, received {}",
+                    fields.len(),
+                    values.len()
+                ));
+            }
+            Ok(Value::Struct(
+                fields
+                    .iter()
+                    .zip(values)
+                    .map(|(field, value)| json_to_value(field, value))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ))
+        }
+        SignatureType::DictEntry(_, _) => {
+            Err("dictionary entries are represented by JSON objects or key/value pairs".to_owned())
+        }
+        SignatureType::Variant => json_to_variant(json),
+    }
+}
+
+fn json_to_dictionary(
+    key_type: &SignatureType,
+    value_type: &SignatureType,
+    json: &JsonValue,
+) -> Result<Value, String> {
+    let mut entries = Vec::new();
+    match json {
+        JsonValue::Object(values) if *key_type == SignatureType::String => {
+            for (key, value) in values {
+                entries.push(Value::DictEntry(
+                    Box::new(json_to_value(key_type, &JsonValue::String(key.clone()))?),
+                    Box::new(json_to_value(value_type, value)?),
+                ));
+            }
+        }
+        JsonValue::Array(values) => {
+            for entry in values {
+                let JsonValue::Array(pair) = entry else {
+                    return Err("dictionary entries must be two-element JSON arrays".to_owned());
+                };
+                if pair.len() != 2 {
+                    return Err("dictionary entries must contain a key and value".to_owned());
+                }
+                entries.push(Value::DictEntry(
+                    Box::new(json_to_value(key_type, &pair[0])?),
+                    Box::new(json_to_value(value_type, &pair[1])?),
+                ));
+            }
+        }
+        _ => return Err("expected a JSON object or array of key/value pairs".to_owned()),
+    }
+    Ok(Value::Array {
+        element_type: SignatureType::DictEntry(
+            Box::new(key_type.clone()),
+            Box::new(value_type.clone()),
+        ),
+        values: entries,
+    })
+}
+
+fn json_to_variant(json: &JsonValue) -> Result<Value, String> {
+    if let JsonValue::Object(fields) = json {
+        if let (Some(JsonValue::String(signature)), Some(value)) =
+            (fields.get("$type"), fields.get("$value"))
+        {
+            let mut types = parse_signature(signature).map_err(|error| error.to_string())?;
+            if types.len() != 1 {
+                return Err("variant $type must contain exactly one complete signature".to_owned());
+            }
+            let signature = types.remove(0);
+            let value = json_to_value(&signature, value)?;
+            return Ok(Value::Variant {
+                signature,
+                value: Box::new(value),
+            });
+        }
+    }
+    let (signature, value) = infer_variant_value(json)?;
+    Ok(Value::Variant {
+        signature,
+        value: Box::new(value),
+    })
+}
+
+fn infer_variant_value(json: &JsonValue) -> Result<(SignatureType, Value), String> {
+    match json {
+        JsonValue::Null => Err("null has no AllJoyn value type".to_owned()),
+        JsonValue::Bool(value) => Ok((SignatureType::Boolean, Value::Boolean(*value))),
+        JsonValue::Number(number) => infer_number(number),
+        JsonValue::String(value) => Ok((SignatureType::String, Value::String(value.to_owned()))),
+        JsonValue::Array(values) => {
+            if values.is_empty() {
+                return Err(
+                    "empty arrays in variants need an explicit {\"$type\":\"as\",\"$value\":[]} type tag"
+                        .to_owned(),
+                );
+            }
+            let inferred = values
+                .iter()
+                .map(infer_variant_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            let homogeneous_type = inferred
+                .first()
+                .map(|(ty, _)| ty.clone())
+                .expect("non-empty array");
+            if inferred.iter().all(|(ty, _)| *ty == homogeneous_type) {
+                Ok((
+                    SignatureType::Array(Box::new(homogeneous_type)),
+                    Value::Array {
+                        element_type: inferred[0].0.clone(),
+                        values: inferred.into_iter().map(|(_, value)| value).collect(),
+                    },
+                ))
+            } else {
+                Ok((
+                    SignatureType::Array(Box::new(SignatureType::Variant)),
+                    Value::Array {
+                        element_type: SignatureType::Variant,
+                        values: inferred
+                            .into_iter()
+                            .map(|(signature, value)| Value::Variant {
+                                signature,
+                                value: Box::new(value),
+                            })
+                            .collect(),
+                    },
+                ))
+            }
+        }
+        JsonValue::Object(values) => {
+            let key_type = SignatureType::String;
+            let value_type = SignatureType::Variant;
+            let entries = values
+                .iter()
+                .map(|(key, value)| {
+                    let (signature, value) = infer_variant_value(value)?;
+                    Ok(Value::DictEntry(
+                        Box::new(Value::String(key.clone())),
+                        Box::new(Value::Variant {
+                            signature,
+                            value: Box::new(value),
+                        }),
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok((
+                SignatureType::Array(Box::new(SignatureType::DictEntry(
+                    Box::new(key_type),
+                    Box::new(value_type),
+                ))),
+                Value::Array {
+                    element_type: SignatureType::DictEntry(
+                        Box::new(SignatureType::String),
+                        Box::new(SignatureType::Variant),
+                    ),
+                    values: entries,
+                },
+            ))
+        }
+    }
+}
+
+fn infer_number(number: &Number) -> Result<(SignatureType, Value), String> {
+    if let Some(value) = number.as_u64() {
+        if let Ok(value) = u32::try_from(value) {
+            return Ok((SignatureType::UInt32, Value::UInt32(value)));
+        }
+        return Ok((SignatureType::UInt64, Value::UInt64(value)));
+    }
+    if let Some(value) = number.as_i64() {
+        if let Ok(value) = i32::try_from(value) {
+            return Ok((SignatureType::Int32, Value::Int32(value)));
+        }
+        return Ok((SignatureType::Int64, Value::Int64(value)));
+    }
+    number
+        .as_f64()
+        .map(|value| (SignatureType::Double, Value::Double(value)))
+        .ok_or_else(|| "cannot infer an AllJoyn numeric type".to_owned())
+}
+
+fn value_to_json(value: &Value) -> Result<JsonValue, String> {
+    match value {
+        Value::Byte(value) => Ok(json!(value)),
+        Value::Boolean(value) => Ok(json!(value)),
+        Value::Int16(value) => Ok(json!(value)),
+        Value::UInt16(value) => Ok(json!(value)),
+        Value::Int32(value) => Ok(json!(value)),
+        Value::UInt32(value) => Ok(json!(value)),
+        Value::Int64(value) => Ok(json!(value)),
+        Value::UInt64(value) => Ok(json!(value)),
+        Value::Double(value) => Number::from_f64(*value)
+            .map(JsonValue::Number)
+            .ok_or_else(|| "cannot serialize a non-finite floating-point value".to_owned()),
+        Value::String(value) | Value::ObjectPath(value) | Value::Signature(value) => {
+            Ok(json!(value))
+        }
+        Value::Handle(value) => Ok(json!(value)),
+        Value::Array {
+            element_type: SignatureType::DictEntry(_, _),
+            values,
+        } => dictionary_to_json(values),
+        Value::Array { values, .. } | Value::Struct(values) => values
+            .iter()
+            .map(value_to_json)
+            .collect::<Result<Vec<_>, _>>()
+            .map(JsonValue::Array),
+        Value::DictEntry(key, value) => Ok(JsonValue::Array(vec![
+            value_to_json(key)?,
+            value_to_json(value)?,
+        ])),
+        Value::Variant { signature, value } => Ok(json!({
+            "$type": signature_to_string(signature),
+            "$value": value_to_json(value)?,
+        })),
+    }
+}
+
+fn dictionary_to_json(entries: &[Value]) -> Result<JsonValue, String> {
+    let is_string_keyed = entries.iter().all(|entry| {
+        matches!(
+            entry,
+            Value::DictEntry(key, _) if matches!(key.as_ref(), Value::String(_))
+        )
+    });
+    if is_string_keyed {
+        let mut object = Map::new();
+        for entry in entries {
+            let Value::DictEntry(key, value) = entry else {
+                return Err("invalid dictionary entry".to_owned());
+            };
+            let Value::String(key) = key.as_ref() else {
+                return Err("dictionary key changed type".to_owned());
+            };
+            object.insert(key.clone(), value_to_json(value)?);
+        }
+        Ok(JsonValue::Object(object))
+    } else {
+        entries
+            .iter()
+            .map(value_to_json)
+            .collect::<Result<Vec<_>, _>>()
+            .map(JsonValue::Array)
+    }
+}
+
+fn signature_to_string(signature: &SignatureType) -> String {
+    match signature {
+        SignatureType::Byte => "y".to_owned(),
+        SignatureType::Boolean => "b".to_owned(),
+        SignatureType::Int16 => "n".to_owned(),
+        SignatureType::UInt16 => "q".to_owned(),
+        SignatureType::Int32 => "i".to_owned(),
+        SignatureType::UInt32 => "u".to_owned(),
+        SignatureType::Int64 => "x".to_owned(),
+        SignatureType::UInt64 => "t".to_owned(),
+        SignatureType::Double => "d".to_owned(),
+        SignatureType::String => "s".to_owned(),
+        SignatureType::ObjectPath => "o".to_owned(),
+        SignatureType::Signature => "g".to_owned(),
+        SignatureType::Handle => "h".to_owned(),
+        SignatureType::Variant => "v".to_owned(),
+        SignatureType::Array(element) => format!("a{}", signature_to_string(element)),
+        SignatureType::Struct(fields) => format!(
+            "({})",
+            fields.iter().map(signature_to_string).collect::<String>()
+        ),
+        SignatureType::DictEntry(key, value) => {
+            format!(
+                "{{{}{}}}",
+                signature_to_string(key),
+                signature_to_string(value)
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_method_signatures_from_introspection() {
+        let methods = parse_introspection(
+            r#"<node><interface name="org.example.Service">
+                 <method name="Echo"><arg type="s" direction="in"/><arg type="s" direction="out"/></method>
+                 <method name="Set"><arg type="a{sv}"/></method>
+                 <signal name="Changed"><arg type="u"/></signal>
+               </interface></node>"#,
+        )
+        .unwrap();
+        assert_eq!(methods.len(), 2);
+        assert_eq!(methods[0].input_signature, "s");
+        assert_eq!(methods[0].output_signature, "s");
+        assert_eq!(methods[1].input_signature, "a{sv}");
+        assert_eq!(methods[1].output_signature, "");
+    }
+
+    #[test]
+    fn converts_json_containers_and_infers_variant_values() {
+        let dictionary_type = parse_signature("a{sv}").unwrap().remove(0);
+        let json = json!({"name": "lamp", "enabled": true, "level": 4});
+        let encoded = json_to_value(&dictionary_type, &json).unwrap();
+        assert_eq!(
+            value_to_json(&encoded).unwrap(),
+            json!({
+                "name": {"$type": "s", "$value": "lamp"},
+                "enabled": {"$type": "b", "$value": true},
+                "level": {"$type": "u", "$value": 4}
+            })
+        );
+        let explicit = json_to_variant(&json!({"$type": "as", "$value": ["a", "b"]})).unwrap();
+        assert!(matches!(
+            explicit,
+            Value::Variant {
+                signature: SignatureType::Array(_),
+                ..
+            }
+        ));
+
+        let array_of_structs = parse_signature("a(us)").unwrap().remove(0);
+        let json = json!([[3, "first"], [8, "second"]]);
+        let encoded = json_to_value(&array_of_structs, &json).unwrap();
+        assert_eq!(value_to_json(&encoded).unwrap(), json);
+
+        let numeric_keys = parse_signature("a{us}").unwrap().remove(0);
+        let json = json!([[1, "one"], [2, "two"]]);
+        let encoded = json_to_value(&numeric_keys, &json).unwrap();
+        assert_eq!(value_to_json(&encoded).unwrap(), json);
+    }
+}

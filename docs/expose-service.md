@@ -160,6 +160,11 @@ loop {
 }
 ```
 
+Le `JoinRequested` reçu ici est le seul endroit où répondre à `AcceptSession`.
+`BusAttachment::receive()` filtre cet appel de contrôle afin qu'un répartiteur
+applicatif ne renvoie pas en parallèle une seconde réponse (par exemple
+`UnknownObject`), ce qui ferait échouer la jonction côté routeur.
+
 Le service doit répondre à chaque demande `JoinRequested`. `respond_to_join`
 envoie le booléen au routeur, qui termine ou refuse alors le `JoinSession`
 initié par le client. `SessionJoined` confirme que la session est en place.

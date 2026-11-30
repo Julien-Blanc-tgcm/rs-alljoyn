@@ -6,5 +6,7 @@ description = "An incremental Rust implementation of the AllJoyn protocol"
 license = "Apache-2.0"
 
 [dependencies]
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
+quick-xml = "0.37"
+serde_json = "1"
