@@ -8,16 +8,24 @@ use syn::{
     ImplItem, ItemImpl, ItemStruct, LitStr, Pat, PathArguments, ReturnType, Type,
 };
 
+struct Argument {
+    rust_name: syn::Ident,
+    xml_name: LitStr,
+    ty: Type,
+}
+
 struct MemberOptions {
     interface: LitStr,
     name: LitStr,
+    output_names: Option<Vec<LitStr>>,
 }
 
 struct Method {
     rust_name: syn::Ident,
     interface: LitStr,
     member_name: LitStr,
-    arguments: Vec<(syn::Ident, Type)>,
+    arguments: Vec<Argument>,
+    output_names: Option<Vec<LitStr>>,
     output_type: Type,
     returns_result: bool,
 }
@@ -25,7 +33,7 @@ struct Method {
 struct Signal {
     interface: LitStr,
     member_name: LitStr,
-    arguments: Vec<(syn::Ident, Type)>,
+    arguments: Vec<Argument>,
 }
 
 #[proc_macro_attribute]
@@ -427,17 +435,30 @@ fn parse_method(method: &mut syn::ImplItemFn, attribute: &Attribute) -> syn::Res
     }
     let options = parse_member_options(attribute, &method.sig.ident)?;
     validate_receiver(&method.sig.inputs, &method.sig)?;
-    let arguments = method_arguments(&method.sig.inputs, 1)?;
+    let arguments = method_arguments(&mut method.sig.inputs, 1)?;
     let declared_output = match &method.sig.output {
         ReturnType::Default => parse_quote!(()),
         ReturnType::Type(_, ty) => (**ty).clone(),
     };
     let (output_type, error_type) = split_result_type(&declared_output)?;
+    if let Some(output_names) = &options.output_names {
+        let output_count = output_argument_count(&output_type);
+        if output_names.len() != output_count {
+            return Err(syn::Error::new_spanned(
+                &method.sig.output,
+                format!(
+                    "expected {output_count} output names, received {}",
+                    output_names.len()
+                ),
+            ));
+        }
+    }
     Ok(Method {
         rust_name: method.sig.ident.clone(),
         interface: options.interface,
         member_name: options.name,
         arguments,
+        output_names: options.output_names,
         output_type,
         returns_result: error_type.is_some(),
     })
@@ -451,9 +472,14 @@ fn parse_signal(method: &mut syn::ImplItemFn, attribute: &Attribute) -> syn::Res
         ));
     }
     let options = parse_member_options(attribute, &method.sig.ident)?;
+    if options.output_names.is_some() {
+        return Err(syn::Error::new_spanned(
+            attribute,
+            "out_names is only valid for AllJoyn methods",
+        ));
+    }
     validate_receiver(&method.sig.inputs, &method.sig)?;
-    let inputs = method.sig.inputs.iter().skip(1).collect::<Vec<_>>();
-    let Some(FnArg::Typed(bus_argument)) = inputs.first() else {
+    let Some(FnArg::Typed(bus_argument)) = method.sig.inputs.iter().nth(1) else {
         return Err(syn::Error::new_spanned(
             &method.sig,
             "signal emitter signature must be (&self, bus: &BusAttachment, ...)",
@@ -465,9 +491,16 @@ fn parse_signal(method: &mut syn::ImplItemFn, attribute: &Attribute) -> syn::Res
             "expected an identifier for the BusAttachment argument",
         ));
     };
-    let arguments = method_arguments(&method.sig.inputs, 2)?;
-    let argument_names = arguments.iter().map(|(name, _)| name).collect::<Vec<_>>();
-    let argument_types = arguments.iter().map(|(_, ty)| ty).collect::<Vec<_>>();
+    let bus_ident = bus_ident.ident.clone();
+    let arguments = method_arguments(&mut method.sig.inputs, 2)?;
+    let argument_names = arguments
+        .iter()
+        .map(|argument| &argument.rust_name)
+        .collect::<Vec<_>>();
+    let argument_types = arguments
+        .iter()
+        .map(|argument| &argument.ty)
+        .collect::<Vec<_>>();
     let interface = &options.interface;
     let member_name = &options.name;
     let body: syn::Block = parse_quote!({
@@ -516,25 +549,72 @@ fn validate_receiver(
 }
 
 fn method_arguments(
-    inputs: &syn::punctuated::Punctuated<FnArg, syn::Token![,]>,
+    inputs: &mut syn::punctuated::Punctuated<FnArg, syn::Token![,]>,
     skip: usize,
-) -> syn::Result<Vec<(syn::Ident, Type)>> {
+) -> syn::Result<Vec<Argument>> {
     inputs
-        .iter()
+        .iter_mut()
         .skip(skip)
         .map(|argument| {
-            let FnArg::Typed(argument) = argument else {
+            let FnArg::Typed(typed_argument) = argument else {
                 return Err(syn::Error::new_spanned(argument, "unexpected receiver"));
             };
-            let Pat::Ident(name) = argument.pat.as_ref() else {
+            let Pat::Ident(pattern) = typed_argument.pat.as_ref() else {
                 return Err(syn::Error::new_spanned(
-                    &argument.pat,
+                    &typed_argument.pat,
                     "AllJoyn arguments must use simple identifier patterns",
                 ));
             };
-            Ok((name.ident.clone(), (*argument.ty).clone()))
+            let rust_name = pattern.ident.clone();
+            let xml_name = parse_argument_name(&mut typed_argument.attrs, &rust_name)?;
+            Ok(Argument {
+                rust_name,
+                xml_name,
+                ty: (*typed_argument.ty).clone(),
+            })
         })
         .collect()
+}
+
+fn parse_argument_name(attrs: &mut Vec<Attribute>, rust_name: &syn::Ident) -> syn::Result<LitStr> {
+    let mut name = None;
+    for attribute in attrs
+        .iter()
+        .filter(|attribute| attribute.path().is_ident("alljoyn_arg"))
+    {
+        if name.is_some() {
+            return Err(syn::Error::new_spanned(
+                attribute,
+                "an argument can have only one #[alljoyn_arg] attribute",
+            ));
+        }
+        attribute.parse_nested_meta(|meta| {
+            if meta.path.is_ident("name") {
+                if name.is_some() {
+                    return Err(meta.error("argument name can only be specified once"));
+                }
+                name = Some(meta.value()?.parse::<LitStr>()?);
+                Ok(())
+            } else {
+                Err(meta.error("expected name = \"...\""))
+            }
+        })?;
+    }
+    attrs.retain(|attribute| !attribute.path().is_ident("alljoyn_arg"));
+
+    let name = name.unwrap_or_else(|| {
+        LitStr::new(
+            rust_name.to_string().trim_start_matches("r#"),
+            rust_name.span(),
+        )
+    });
+    if name.value().is_empty() {
+        return Err(syn::Error::new_spanned(
+            name,
+            "AllJoyn argument names cannot be empty",
+        ));
+    }
+    Ok(name)
 }
 
 fn parse_member_options(
@@ -543,6 +623,7 @@ fn parse_member_options(
 ) -> syn::Result<MemberOptions> {
     let mut interface = None;
     let mut name = None;
+    let mut output_names = None;
     attribute.parse_nested_meta(|meta| {
         if meta.path.is_ident("interface") {
             interface = Some(meta.value()?.parse::<LitStr>()?);
@@ -550,15 +631,40 @@ fn parse_member_options(
         } else if meta.path.is_ident("name") {
             name = Some(meta.value()?.parse::<LitStr>()?);
             Ok(())
+        } else if meta.path.is_ident("out_names") {
+            if output_names.is_some() {
+                return Err(meta.error("out_names can only be specified once"));
+            }
+            let content;
+            syn::parenthesized!(content in meta.input);
+            let names =
+                syn::punctuated::Punctuated::<LitStr, syn::Token![,]>::parse_terminated(&content)?;
+            if names.iter().any(|name| name.value().is_empty()) {
+                return Err(meta.error("output argument names cannot be empty"));
+            }
+            output_names = Some(names.into_iter().collect());
+            Ok(())
         } else {
-            Err(meta.error("expected interface = \"...\" or name = \"...\""))
+            Err(meta
+                .error("expected interface = \"...\", name = \"...\", or out_names(\"...\", ...)"))
         }
     })?;
     let interface = interface
         .ok_or_else(|| syn::Error::new_spanned(attribute, "missing interface = \"...\""))?;
     let name = name
         .unwrap_or_else(|| LitStr::new(&snake_to_pascal(&rust_name.to_string()), rust_name.span()));
-    Ok(MemberOptions { interface, name })
+    Ok(MemberOptions {
+        interface,
+        name,
+        output_names,
+    })
+}
+
+fn output_argument_count(ty: &Type) -> usize {
+    match ty {
+        Type::Tuple(tuple) => tuple.elems.len(),
+        _ => 1,
+    }
 }
 
 fn split_result_type(ty: &Type) -> syn::Result<(Type, Option<Type>)> {
@@ -596,37 +702,72 @@ fn split_result_type(ty: &Type) -> syn::Result<(Type, Option<Type>)> {
 
 fn method_xml(method: &Method) -> TokenStream2 {
     let name = &method.member_name;
-    let input_arguments = method.arguments.iter().map(|(_, ty)| {
+    let input_arguments = method.arguments.iter().map(|argument| {
+        let xml_name = LitStr::new(
+            &escape_xml_attribute(&argument.xml_name.value()),
+            argument.xml_name.span(),
+        );
+        let ty = &argument.ty;
         quote! {
             xml.push_str(&format!(
-                "<arg type=\"{}\" direction=\"in\"/>",
+                "<arg name=\"{}\" type=\"{}\" direction=\"in\"/>",
+                #xml_name,
                 <#ty as ::alljoyn::AllJoynValue>::signature()
             ));
         }
     });
     let output_type = &method.output_type;
+    let output_names = method
+        .output_names
+        .iter()
+        .flatten()
+        .map(|name| LitStr::new(&escape_xml_attribute(&name.value()), name.span()))
+        .collect::<Vec<_>>();
     quote! {
         xml.push_str(&format!("<method name=\"{}\">", #name));
         #(#input_arguments)*
         let __output_signatures =
             <#output_type as ::alljoyn::AllJoynOutput>::argument_signatures();
-        for __output_signature in __output_signatures {
-            xml.push_str(&format!(
-                "<arg type=\"{}\" direction=\"out\"/>",
-                __output_signature
-            ));
+        let __output_names: &[&str] = &[#(#output_names),*];
+        for (index, __output_signature) in __output_signatures.into_iter().enumerate() {
+            if let Some(__output_name) = __output_names.get(index) {
+                xml.push_str(&format!(
+                    "<arg name=\"{}\" type=\"{}\" direction=\"out\"/>",
+                    __output_name,
+                    __output_signature
+                ));
+            } else {
+                xml.push_str(&format!(
+                    "<arg type=\"{}\" direction=\"out\"/>",
+                    __output_signature
+                ));
+            }
         }
         xml.push_str("</method>");
     }
 }
 
+fn escape_xml_attribute(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn signal_xml(signal: &Signal) -> TokenStream2 {
     let name = &signal.member_name;
-    let arguments = signal.arguments.iter().map(|(_, ty)| {
+    let arguments = signal.arguments.iter().map(|argument| {
+        let xml_name = LitStr::new(
+            &escape_xml_attribute(&argument.xml_name.value()),
+            argument.xml_name.span(),
+        );
+        let ty = &argument.ty;
         quote! {
             xml.push_str(&format!(
-                "<arg type=\"{}\"/>",
-                    <#ty as ::alljoyn::AllJoynValue>::signature()
+                "<arg name=\"{}\" type=\"{}\"/>",
+                #xml_name,
+                <#ty as ::alljoyn::AllJoynValue>::signature()
             ));
         }
     });
@@ -642,8 +783,10 @@ fn dispatch_method(method: &Method) -> TokenStream2 {
     let member = &method.member_name;
     let rust_name = &method.rust_name;
     let arguments = &method.arguments;
-    let argument_bindings = arguments.iter().enumerate().map(|(index, (name, ty))| {
+    let argument_bindings = arguments.iter().enumerate().map(|(index, argument)| {
         let index = syn::Index::from(index);
+        let name = &argument.rust_name;
+        let ty = &argument.ty;
         quote! {
             let #name = match <#ty as ::alljoyn::AllJoynValue>::from_value(__alljoyn_arguments[#index].clone()) {
                 Ok(value) => value,
@@ -658,7 +801,7 @@ fn dispatch_method(method: &Method) -> TokenStream2 {
             };
         }
     });
-    let argument_names = arguments.iter().map(|(name, _)| name);
+    let argument_names = arguments.iter().map(|argument| &argument.rust_name);
     let output_type = &method.output_type;
     let output_handling = if method.returns_result {
         quote! {

@@ -90,6 +90,39 @@ des types composés, notamment des tableaux, structs et variants. Les clés
 dupliquées reçues sur le bus sont rejetées plutôt que perdues silencieusement
 dans la map Rust.
 
+Les paramètres d'entrée des méthodes et les arguments des signaux apparaissent
+dans l'introspection avec leur nom Rust. Pour le remplacer, ajoutez
+`#[alljoyn_arg(name = "...")]` sur le paramètre concerné :
+
+```rust,ignore
+async fn set_enabled(
+    &self,
+    #[alljoyn_arg(name = "device_id")] id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    // ...
+}
+```
+
+Le XML utilise `device_id`, `enabled` et leurs signatures comme noms/types
+d'arguments. Les arguments de sortie provenant d'un type de retour n'ont pas de
+nom Rust associé ; donnez-leur des noms via `out_names` sur l'attribut de la
+méthode :
+
+```rust,ignore
+#[alljoyn_method(
+    interface = "org.example.Greeter",
+    name = "GetDevice",
+    out_names("device_id", "enabled")
+)]
+async fn get_device(&self) -> Result<(String, bool), String> {
+    // ...
+}
+```
+
+Le nombre de noms doit correspondre au nombre d'arguments de sortie (ici deux).
+Pour un retour tuple, chaque élément reçoit le nom correspondant dans l'ordre.
+
 Un struct Rust nommé ou tuple peut être converti en struct AllJoyn positionnel
 avec `#[derive(AllJoynValue)]`. L'ordre des champs détermine l'ordre des valeurs
 sur le fil ; chaque champ doit lui-même implémenter `AllJoynValue` :

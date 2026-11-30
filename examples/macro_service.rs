@@ -35,10 +35,14 @@ impl MacroService {
         Ok(state)
     }
 
-    #[alljoyn_method(interface = "org.example.MacroService", name = "EchoState2")]
+    #[alljoyn_method(
+        interface = "org.example.MacroService",
+        name = "EchoState2",
+        out_names("returned_count", "returned_label", "returned_tags")
+    )]
     async fn echo_state2(
         &self,
-        count: u32,
+        #[alljoyn_arg(name = "item_count")] count: u32,
         label: String,
         tags: Vec<String>,
     ) -> Result<(u32, String, Vec<String>), String> {
@@ -159,14 +163,18 @@ mod tests {
         let xml = MacroService::alljoyn_introspection_xml();
         assert!(xml.contains("<node name=\"/org/example/MacroService\">"));
         assert!(xml.contains("<method name=\"Echo\">"));
-        assert!(xml.contains("<arg type=\"s\" direction=\"in\"/>"));
-        assert!(xml.contains("<method name=\"EchoState\">"));
-        assert!(xml.contains("<arg type=\"(usas)\" direction=\"in\"/>"));
         assert!(xml.contains(
-            "<method name=\"EchoState2\"><arg type=\"u\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/><arg type=\"s\" direction=\"out\"/><arg type=\"as\" direction=\"out\"/>"
+            "<method name=\"Add\"><arg name=\"left\" type=\"u\" direction=\"in\"/><arg name=\"right\" type=\"u\" direction=\"in\"/>"
+        ));
+        assert!(xml.contains("<method name=\"EchoState\">"));
+        assert!(xml.contains(
+            "<method name=\"EchoState\"><arg name=\"state\" type=\"(usas)\" direction=\"in\"/>"
+        ));
+        assert!(xml.contains(
+            "<method name=\"EchoState2\"><arg name=\"item_count\" type=\"u\" direction=\"in\"/><arg name=\"label\" type=\"s\" direction=\"in\"/><arg name=\"tags\" type=\"as\" direction=\"in\"/><arg name=\"returned_count\" type=\"u\" direction=\"out\"/><arg name=\"returned_label\" type=\"s\" direction=\"out\"/><arg name=\"returned_tags\" type=\"as\" direction=\"out\"/>"
         ));
         assert!(xml.contains("<arg type=\"a{sv}\" direction=\"out\"/>"));
-        assert!(xml.contains("<signal name=\"StatusChanged\">"));
+        assert!(xml.contains("<signal name=\"StatusChanged\"><arg name=\"status\" type=\"u\"/>"));
     }
 
     #[tokio::test]
