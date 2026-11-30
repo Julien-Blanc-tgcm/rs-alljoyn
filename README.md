@@ -108,11 +108,15 @@ cargo run --example discover_services -- 127.0.0.1:9955
 cargo run --example expose_service -- 127.0.0.1:9955
 cargo run --example macro_client -- 127.0.0.1:9955
 cargo run --example macro_service -- 127.0.0.1:9955
+cargo run --example standalone_console
 ```
 
 - `alljoyn_console` : console interactive qui découvre les services publiant
   `About.Announce`, rejoint leur session, lit leurs interfaces par introspection
   et permet d'appeler leurs méthodes.
+- `standalone_console` : la même console, avec le routeur `alljoyn-router`
+  embarqué dans le même processus (aucun daemon externe requis ; un argument
+  facultatif choisit l'adresse d'écoute du routeur embarqué).
 - `discover_and_introspect` : découverte de services et introspection typée.
 - `expose_service` : service bas niveau (port de session, nom de bus, annonce
   About, distribution manuelle des appels).
@@ -155,8 +159,8 @@ Implémentation incrémentale, en cours de développement :
 - L'authentification TCP implémente actuellement le mécanisme `ANONYMOUS` (côté
   client comme côté routeur).
 - Le routeur couvre les noms well-known, la découverte, les match rules, le
-  rejeu sessionless et les sessions hébergées ; `org.alljoyn.Bus.Ping` et le
-  relais bus-à-bus restent à implémenter
+  rejeu sessionless, les sessions hébergées et le ping de présence
+  (`org.alljoyn.Bus.Ping`) ; le relais bus-à-bus reste à implémenter
   (voir [`docs/router.md`](docs/router.md)).
 - `ProxyObject::introspect` renvoie le XML brut ; utiliser `alljoyn-introspection`
   pour l'obtenir en données typées.

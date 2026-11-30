@@ -58,6 +58,11 @@ tests et exemples d'utiliser le routeur embarqué sans dépendance supplémentai
 - **Sessions** : `BindSessionPort`/`UnbindSessionPort`, `JoinSession` avec
   acceptation par l'hôte, `LeaveSession`, signaux `SessionJoined`/`SessionLost`
   et livraison des signaux de session aux membres (voir ci-dessous).
+- **Présence et keepalive** : `org.alljoyn.Bus.Ping` (`su` → `u`) répond 1
+  (joignable), 4 (nom inconnu) ou 6 (propriétaire déconnecté) d'après l'état
+  des connexions ; l'interface standard `org.freedesktop.DBus.Peer`
+  (`Ping`, `GetMachineId`) est aussi servie, ce qui permet au keepalive du
+  client `alljoyn` de fonctionner.
 
 ## Match rules
 
@@ -144,7 +149,6 @@ déconnexion de l'hôte).
 
 ## Feuille de route
 
-- Étape 4 : endpoints standards (`org.alljoyn.Bus.Ping`).
 - Étape 5 : relais bus-à-bus (le `BusHello` est déjà reconnu).
 - Authentification au-delà d'`ANONYMOUS`.
 - Négociation des options de session et signaux

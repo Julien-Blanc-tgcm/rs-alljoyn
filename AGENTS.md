@@ -40,7 +40,10 @@ protocolaire et rester couverts par des tests ciblés.
 - `alljoyn-introspection/` : modèle typé et parseur XML indépendant pour les
   nœuds, interfaces, méthodes, signaux, propriétés, arguments et annotations.
 - `examples/` : console cliente, découverte/introspection et exemples de
-  services bas niveau ou déclaratifs.
+  services bas niveau ou déclaratifs. La logique de la console vit dans
+  `examples/alljoyn_console/app.rs` (module `app`) ; l'exemple
+  `standalone_console` la réutilise via `#[path = "../alljoyn_console/app.rs"]`
+  pour embarquer le routeur dans le même processus.
 - `docs/` : guides en français pour la console, les appels distants,
   l'introspection typée, les services bas niveau ou déclaratifs et les clients
   typés.
@@ -55,6 +58,9 @@ protocolaire et rester couverts par des tests ciblés.
   entrants `org.freedesktop.DBus.Peer.Ping` sont répondus automatiquement dans
   le lecteur réseau : ne pas déplacer ce comportement dans un exemple ou le
   rendre dépendant d'un appel applicatif à `receive()`.
+- Côté routeur, `org.freedesktop.DBus.Peer` (`Ping`, `GetMachineId`) est
+  servie dans `alljoyn-router/src/standard.rs` ; le keepalive du client
+  (`enable_keepalive`) s'appuie dessus, ne pas retirer ce endpoint.
 - Les appels `call`/`call_method` peuvent être bornés avec leurs variantes
   `*_with_timeout`. Abandonner leur future ou annuler sa tâche retire aussi
   l'entrée de réponse en attente ; conserver cette annulation sûre.

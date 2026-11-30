@@ -86,6 +86,10 @@ supprime les match rules du client.
 | `NameHasOwner`, `GetNameOwner` | Résolution de noms |
 | `AddMatch` / `RemoveMatch` (`s`) | Match rules évaluées (voir ci-dessous) |
 
+L'interface standard `org.freedesktop.DBus.Peer` est également servie :
+`Ping` répond par un retour vide et `GetMachineId` renvoie le GUID du
+routeur. C'est l'appel émis par le keepalive du client `alljoyn`.
+
 ### `org.alljoyn.Bus` (sessions)
 
 | Méthode | Notes |
@@ -115,6 +119,7 @@ par `org.alljoyn.Bus.SessionLostWithReason` (`uu`) sur `/org/alljoyn/Bus`.
 | --- | --- |
 | `AdvertiseName` / `CancelAdvertiseName` (`sq`) | Annonce d'un nom possédé ; erreur `AccessDenied` sinon |
 | `FindAdvertisedName` / `CancelFindAdvertisedName` (`s`) | Abonnement par préfixe, avec rejeu des annonces déjà connues |
+| `Ping` (`su` → `u`) | Présence du nom : 1 = joignable, 4 = inconnu, 6 = propriétaire déconnecté ; le timeout est accepté mais ignoré (vérification d'état immédiate) |
 
 Les signaux de découverte sont émis sur le chemin `/org/alljoyn/Bus`,
 interface `org.alljoyn.Bus`, signature `sqs` (nom, transport, préfixe
@@ -148,9 +153,8 @@ permet à un client qui souscrit aux annonces About (`who_implements`) de
 recevoir les annonces émises avant sa connexion, y compris après un
 redémarrage du service qui les a émises. En contrepartie, une annonce périmée
 peut être rejouée : l'émetteur n'est peut-être plus joignable. Les clients
-(motif console) vérifient la joignabilité avec `org.alljoyn.Bus.Ping` avant de
-considérer un service comme présent ; le ping du routeur est prévu à
-l'étape 4.
+(motif console) vérifient la présence avec `org.alljoyn.Bus.Ping` avant de
+considérer un service comme présent.
 
 ## Limites actuelles
 
@@ -158,9 +162,9 @@ l'étape 4.
 - Options de session retransmises à l'hôte mais non négociées (les options
   rejoignies sont toujours vides) ; `SessionMemberAdded`/`SessionMemberRemoved`
   ne sont pas émis ; pas de canal de trafic dédié par session.
-- `org.alljoyn.Bus.Ping` n'est pas répondu (étape 4) ; les erreurs
-  `UNKNOWN_NAME` / `UNREACHABLE` de la console proviennent d'un routeur de
-  référence.
+- `org.alljoyn.Bus.Ping` ne vérifie que la présence du nom côté routeur : un
+  client connecté mais qui ne répond pas au niveau applicatif est rapporté
+  joignable.
 - Relais bus-à-bus non implémenté (étape 5) ; le `BusHello` est reconnu mais
   n'ouvre pas de lien de relais.
 - Clés `argN` des match rules ignorées ; les serials des signaux rejoués du
