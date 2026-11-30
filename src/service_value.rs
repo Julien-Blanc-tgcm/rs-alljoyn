@@ -22,12 +22,31 @@ pub trait AllJoynValue: Sized {
     fn into_output_values(self) -> Result<Vec<Value>, String> {
         Ok(vec![self.into_value()?])
     }
+
+    /// Decodes one or more AllJoyn values into this type.
+    ///
+    /// The default implementation expects exactly one value. Tuples override it
+    /// to accept one value per element, matching the flat signature used by
+    /// multiple method outputs and signal arguments.
+    fn from_output_values(values: Vec<Value>) -> Result<Self, String> {
+        let mut values = values.into_iter();
+        let value = values
+            .next()
+            .ok_or_else(|| "missing AllJoyn output value".to_owned())?;
+        if values.next().is_some() {
+            return Err("expected exactly one AllJoyn output value".to_owned());
+        }
+        Self::from_value(value)
+    }
 }
 
 /// Converts one method return value into its wire signature and body values.
-pub trait AllJoynOutput {
+pub trait AllJoynOutput: Sized {
     fn signature() -> String;
     fn into_values(self) -> Result<Vec<Value>, String>;
+
+    /// Decodes the values received in a method return or signal body.
+    fn from_values(values: Vec<Value>) -> Result<Self, String>;
 
     fn argument_signatures() -> Vec<String> {
         let signature = Self::signature();
@@ -98,6 +117,14 @@ impl AllJoynOutput for () {
     fn into_values(self) -> Result<Vec<Value>, String> {
         Ok(Vec::new())
     }
+
+    fn from_values(values: Vec<Value>) -> Result<Self, String> {
+        if values.is_empty() {
+            Ok(())
+        } else {
+            Err("expected no AllJoyn output values".to_owned())
+        }
+    }
 }
 
 impl<T: AllJoynValue> AllJoynOutput for T {
@@ -107,6 +134,10 @@ impl<T: AllJoynValue> AllJoynOutput for T {
 
     fn into_values(self) -> Result<Vec<Value>, String> {
         self.into_output_values()
+    }
+
+    fn from_values(values: Vec<Value>) -> Result<Self, String> {
+        T::from_output_values(values)
     }
 
     fn argument_signatures() -> Vec<String> {
@@ -190,6 +221,24 @@ macro_rules! tuple_value {
                 Ok(vec![
                     $(<$type as AllJoynValue>::into_value($value)?,)+
                 ])
+            }
+
+            fn from_output_values(values: Vec<Value>) -> Result<Self, String> {
+                let expected = [$(stringify!($type)),+].len();
+                if values.len() != expected {
+                    return Err(format!(
+                        "expected {expected} AllJoyn output values, received {}",
+                        values.len()
+                    ));
+                }
+                let mut values = values.into_iter();
+                Ok((
+                    $(
+                        <$type as AllJoynValue>::from_value(
+                            values.next().ok_or_else(|| "missing AllJoyn output value".to_owned())?
+                        )?,
+                    )+
+                ))
             }
         }
     };
@@ -400,6 +449,31 @@ mod tests {
     fn converts_empty_method_outputs() {
         assert_eq!(<() as AllJoynOutput>::signature(), "");
         assert!(().into_values().unwrap().is_empty());
+        assert_eq!(<() as AllJoynOutput>::from_values(Vec::new()).unwrap(), ());
+        assert!(<() as AllJoynOutput>::from_values(vec![Value::UInt32(1)]).is_err());
+    }
+
+    #[test]
+    fn decodes_method_outputs_and_signal_arguments() {
+        assert_eq!(
+            <String as AllJoynOutput>::from_values(vec![Value::String("ok".to_owned())]).unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            <(u32, String) as AllJoynOutput>::from_values(vec![
+                Value::UInt32(7),
+                Value::String("ready".to_owned()),
+            ])
+            .unwrap(),
+            (7, "ready".to_owned())
+        );
+        assert!(<(u32, String) as AllJoynOutput>::from_values(vec![Value::UInt32(7)]).is_err());
+        assert!(<String as AllJoynOutput>::from_values(Vec::new()).is_err());
+        assert!(<String as AllJoynOutput>::from_values(vec![
+            Value::String("first".to_owned()),
+            Value::String("second".to_owned()),
+        ])
+        .is_err());
     }
 
     #[test]

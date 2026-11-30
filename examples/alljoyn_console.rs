@@ -7,8 +7,8 @@ use std::{
 
 use alljoyn::{
     parse_signature, AboutAnnouncement, BusAttachment, BusError, DiscoveryEvent,
-    FindAdvertisedNameReply, HeaderField, Message, MessageType, RemoteErrorKind, SignatureType,
-    StandardErrorKind, Value,
+    FindAdvertisedNameReply, HeaderField, Message, MessageType, RemoteError, RemoteErrorKind,
+    SignatureType, StandardErrorKind, Value,
 };
 use alljoyn_introspection::{parse as parse_introspection, ArgumentDirection, Method, Node};
 use serde_json::{json, Map, Number, Value as JsonValue};
@@ -103,6 +103,7 @@ async fn run_console(
 ) -> Result<(), Box<dyn Error>> {
     let mut name_owners = HashMap::<String, String>::new();
     let mut owner_names = HashMap::<String, HashSet<String>>::new();
+    let mut unresolved_advertisements = HashSet::<String>::new();
     let mut monitors = Vec::<SignalMonitor>::new();
     let mut incoming = bus.subscribe();
     let ctrl_c = tokio::signal::ctrl_c();
@@ -141,6 +142,7 @@ async fn run_console(
                         match get_name_owner(bus, &name).await {
                             Ok(owner) => {
                                 println!("\nFound advertised name {name} (owner {owner}).");
+                                unresolved_advertisements.remove(&name);
                                 name_owners.insert(name.clone(), owner.clone());
                                 let names = owner_names.entry(owner.clone()).or_default();
                                 names.insert(name.clone());
@@ -151,27 +153,37 @@ async fn run_console(
                                 }
                             }
                             // AllJoyn-advertised names are not always visible to
-                            // the router's D-Bus GetNameOwner implementation.
+                            // the router's D-Bus GetNameOwner implementation,
+                            // especially when the service lives on another
+                            // routing node.
                             Err(BusError::RemoteError(error))
-                                if error.error_name == "org.freedesktop.DBus.Error.NameHasNoOwner" => {}
+                                if error.error_name == "org.freedesktop.DBus.Error.NameHasNoOwner" =>
+                            {
+                                remember_unresolved_advertisement(
+                                    &name,
+                                    &mut unresolved_advertisements,
+                                );
+                            }
                             Err(error) => {
                                 eprintln!("\nCould not resolve advertised name {name}: {error}");
+                                remember_unresolved_advertisement(
+                                    &name,
+                                    &mut unresolved_advertisements,
+                                );
                             }
                         }
                     }
                     DiscoveryEvent::LostAdvertisedName { name, .. } => {
-                        println!("\nLost advertised name {name}.");
-                        if let Some(owner) = remove_lost_advertisement(
+                        handle_lost_advertisement(
+                            bus,
                             &name,
                             &mut name_owners,
                             &mut owner_names,
                             services,
-                        ) {
-                            remove_monitors_for_owner(bus, &owner, &mut monitors).await;
-                            println!(
-                                "\nService {owner} stopped advertising and was removed from the list."
-                            );
-                        }
+                            &mut unresolved_advertisements,
+                            &mut monitors,
+                        )
+                        .await;
                     }
                 }
             }
@@ -554,6 +566,16 @@ async fn list_services(
     name_owners: &mut HashMap<String, String>,
     owner_names: &mut HashMap<String, HashSet<String>>,
 ) {
+    remove_unreachable_services(bus, services, name_owners, owner_names).await;
+    print_services(services);
+}
+
+async fn remove_unreachable_services(
+    bus: &BusAttachment,
+    services: &mut Vec<Service>,
+    name_owners: &mut HashMap<String, String>,
+    owner_names: &mut HashMap<String, HashSet<String>>,
+) {
     let mut index = 0;
     while index < services.len() {
         match service_is_active(bus, &services[index]).await {
@@ -580,8 +602,6 @@ async fn list_services(
             }
         }
     }
-
-    print_services(services);
 }
 
 fn print_services(services: &[Service]) {
@@ -795,6 +815,62 @@ fn forget_owner(
     services.len() != initial_len
 }
 
+fn remember_unresolved_advertisement(name: &str, unresolved: &mut HashSet<String>) {
+    if !is_internal_advertised_name(name) {
+        unresolved.insert(name.to_owned());
+    }
+}
+
+fn is_internal_advertised_name(name: &str) -> bool {
+    name.starts_with("org.alljoyn.About.")
+        || name.starts_with("org.alljoyn.BusNode.")
+        || name.starts_with("org.alljoyn.sl.")
+}
+
+async fn handle_lost_advertisement(
+    bus: &BusAttachment,
+    name: &str,
+    name_owners: &mut HashMap<String, String>,
+    owner_names: &mut HashMap<String, HashSet<String>>,
+    services: &mut Vec<Service>,
+    unresolved_advertisements: &mut HashSet<String>,
+    monitors: &mut Vec<SignalMonitor>,
+) {
+    println!("\nLost advertised name {name}.");
+    let was_unresolved = unresolved_advertisements.remove(name);
+    if let Some(owner) = remove_lost_advertisement(name, name_owners, owner_names, services) {
+        remove_monitors_for_owner(bus, &owner, monitors).await;
+        println!("\nService {owner} stopped advertising and was removed from the list.");
+        return;
+    }
+
+    // When a service lives on another routing node, the local router may not
+    // know the owner of its advertised name. In that case, fall back to
+    // checking whether any known service is still reachable.
+    if was_unresolved {
+        remove_unreachable_services(bus, services, name_owners, owner_names).await;
+    }
+}
+
+fn remote_error_means_missing_service(error: &RemoteError) -> bool {
+    match error.kind {
+        RemoteErrorKind::Standard(
+            StandardErrorKind::NameHasNoOwner | StandardErrorKind::ServiceUnknown,
+        ) => true,
+        // The router uses org.alljoyn.Bus.Blocked for method calls that cannot
+        // be routed. Only the "destination does not exist" variant means the
+        // service is gone; other Blocked errors may be policy decisions.
+        RemoteErrorKind::AllJoyn(_) => {
+            error.error_name == "org.alljoyn.Bus.Blocked"
+                && error
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("destination does not exist"))
+        }
+        _ => false,
+    }
+}
+
 async fn service_is_active(bus: &BusAttachment, service: &Service) -> Result<bool, BusError> {
     let mut resolved_name_owner = false;
     for advertised_name in &service.advertised_names {
@@ -822,14 +898,7 @@ async fn service_is_active(bus: &BusAttachment, service: &Service) -> Result<boo
         Ok(_) => Err(BusError::InvalidRouterReply(
             "Peer.Ping returned an unexpected reply",
         )),
-        Err(BusError::RemoteError(error))
-            if matches!(
-                error.kind,
-                RemoteErrorKind::Standard(
-                    StandardErrorKind::NameHasNoOwner | StandardErrorKind::ServiceUnknown
-                )
-            ) =>
-        {
+        Err(BusError::RemoteError(error)) if remote_error_means_missing_service(&error) => {
             Ok(false)
         }
         Err(BusError::Timeout) => Ok(false),
@@ -1381,6 +1450,27 @@ mod tests {
         }
     }
 
+    fn error_reply_for(request: &Message, error_name: &str, description: &str) -> Message {
+        Message {
+            endian: alljoyn::Endian::Little,
+            message_type: MessageType::Error,
+            flags: 0,
+            version: 1,
+            serial: request.serial + 100,
+            fields: vec![
+                HeaderField::ReplySerial(request.serial),
+                HeaderField::ErrorName(error_name.to_owned()),
+                HeaderField::Signature("s".to_owned()),
+            ],
+            body: alljoyn::encode_body(
+                alljoyn::Endian::Little,
+                "s",
+                &[Value::String(description.to_owned())],
+            )
+            .unwrap(),
+        }
+    }
+
     #[test]
     fn signal_monitor_rules_are_scoped_and_reject_match_rule_injection() {
         assert_eq!(
@@ -1552,6 +1642,42 @@ mod tests {
     }
 
     #[test]
+    fn tracks_unresolved_user_advertisements_but_not_internal_names() {
+        let mut unresolved = HashSet::new();
+
+        remember_unresolved_advertisement("org.example.Remote", &mut unresolved);
+        remember_unresolved_advertisement("org.alljoyn.sl.device.1", &mut unresolved);
+        remember_unresolved_advertisement("org.alljoyn.About.sl.device.1", &mut unresolved);
+        remember_unresolved_advertisement("org.alljoyn.BusNode.device1", &mut unresolved);
+
+        assert_eq!(unresolved, HashSet::from(["org.example.Remote".to_owned()]));
+    }
+
+    #[test]
+    fn treats_unroutable_blocked_errors_as_missing_services() {
+        let missing = RemoteError {
+            error_name: "org.alljoyn.Bus.Blocked".to_owned(),
+            message: Some(
+                "Remote method call blocked -- destination does not exist.  Destination = :remote.1"
+                    .to_owned(),
+            ),
+            body_decode_error: None,
+            kind: RemoteErrorKind::AllJoyn(alljoyn::AllJoynErrorKind::BusStatus),
+        };
+        let policy = RemoteError {
+            error_name: "org.alljoyn.Bus.Blocked".to_owned(),
+            message: Some(
+                "Remote method call blocked -- policy rule denies message delivery.".to_owned(),
+            ),
+            body_decode_error: None,
+            kind: RemoteErrorKind::AllJoyn(alljoyn::AllJoynErrorKind::BusStatus),
+        };
+
+        assert!(remote_error_means_missing_service(&missing));
+        assert!(!remote_error_means_missing_service(&policy));
+    }
+
+    #[test]
     fn removes_a_service_only_after_its_last_advertised_name_is_lost() {
         let sender = ":device.1";
         let first = "org.example.First";
@@ -1634,6 +1760,106 @@ mod tests {
         )
         .await;
         assert!(services.is_empty());
+        server_task.await.unwrap();
+        bus.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn detects_remote_services_that_return_alljoyn_blocked() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let bus = BusAttachment::new();
+        bus.connect_stream(client).await.unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let request = alljoyn::read_message(&mut server).await.unwrap();
+            assert_eq!(
+                request.field(6),
+                Some(&alljoyn::HeaderField::Destination(":gone.1".to_owned()))
+            );
+            let reply = error_reply_for(
+                &request,
+                "org.alljoyn.Bus.Blocked",
+                "Remote method call blocked -- destination does not exist.  Destination = :gone.1",
+            );
+            server.write_all(&reply.encode().unwrap()).await.unwrap();
+        });
+
+        let mut services = vec![service(":gone.1", &[])];
+        list_services(
+            &bus,
+            &mut services,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .await;
+        assert!(services.is_empty());
+        server_task.await.unwrap();
+        bus.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn keeps_remote_services_blocked_by_policy() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let bus = BusAttachment::new();
+        bus.connect_stream(client).await.unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let request = alljoyn::read_message(&mut server).await.unwrap();
+            let reply = error_reply_for(
+                &request,
+                "org.alljoyn.Bus.Blocked",
+                "Remote method call blocked -- policy rule denies message delivery.  Destination = :remote.1",
+            );
+            server.write_all(&reply.encode().unwrap()).await.unwrap();
+        });
+
+        let mut services = vec![service(":remote.1", &[])];
+        list_services(
+            &bus,
+            &mut services,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .await;
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].announcement.sender, ":remote.1");
+        server_task.await.unwrap();
+        bus.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn lost_unresolved_advertisement_removes_unreachable_service() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let bus = BusAttachment::new();
+        bus.connect_stream(client).await.unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let request = alljoyn::read_message(&mut server).await.unwrap();
+            let reply = error_reply_for(
+                &request,
+                "org.alljoyn.Bus.Blocked",
+                "Remote method call blocked -- destination does not exist.  Destination = :remote.1",
+            );
+            server.write_all(&reply.encode().unwrap()).await.unwrap();
+        });
+
+        let mut services = vec![service(":remote.1", &[])];
+        let mut name_owners = HashMap::new();
+        let mut owner_names = HashMap::new();
+        let mut unresolved_advertisements = HashSet::from(["org.example.Remote".to_owned()]);
+        let mut monitors = Vec::new();
+        handle_lost_advertisement(
+            &bus,
+            "org.example.Remote",
+            &mut name_owners,
+            &mut owner_names,
+            &mut services,
+            &mut unresolved_advertisements,
+            &mut monitors,
+        )
+        .await;
+        assert!(services.is_empty());
+        assert!(unresolved_advertisements.is_empty());
         server_task.await.unwrap();
         bus.disconnect().await;
     }

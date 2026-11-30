@@ -19,12 +19,15 @@ protocolaire et rester couverts par des tests ciblés.
   introspection et conversions entre valeurs Rust et AllJoyn, y compris les
   structs, dictionnaires et variants.
 - `alljoyn-macros/` : crate procédural `alljoyn-macros`, réexporté par `alljoyn`.
+- `alljoyn-client-macros/` : crate procédural pour déclarer des clients typés
+  (appels de méthodes et abonnements aux signaux), réexporté par `alljoyn`.
 - `alljoyn-introspection/` : modèle typé et parseur XML indépendant pour les
   nœuds, interfaces, méthodes, signaux, propriétés, arguments et annotations.
 - `examples/` : console cliente, découverte/introspection et exemples de
   services bas niveau ou déclaratifs.
 - `docs/` : guides en français pour la console, les appels distants,
-  l'introspection typée et les services bas niveau ou déclaratifs.
+  l'introspection typée, les services bas niveau ou déclaratifs et les clients
+  typés.
 - `tests/router_live.rs` : tests d'intégration nécessitant un routeur réel sur
   `127.0.0.1:9955`.
 

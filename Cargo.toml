@@ -9,11 +9,12 @@ license = "Apache-2.0"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 serde_json = "1"
+alljoyn-client-macros = { path = "alljoyn-client-macros" }
 alljoyn-macros = { path = "alljoyn-macros" }
 
 [dev-dependencies]
 alljoyn-introspection = { path = "alljoyn-introspection" }
 
 [workspace]
-members = ["alljoyn-introspection", "alljoyn-macros"]
+members = ["alljoyn-client-macros", "alljoyn-introspection", "alljoyn-macros"]
 resolver = "2"
