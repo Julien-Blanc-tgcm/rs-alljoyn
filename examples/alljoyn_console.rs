@@ -152,7 +152,7 @@ async fn run_console(
                             // AllJoyn-advertised names are not always visible to
                             // the router's D-Bus GetNameOwner implementation.
                             Err(BusError::RemoteError(error))
-                                if error == "org.freedesktop.DBus.Error.NameHasNoOwner" => {}
+                                if error.error_name == "org.freedesktop.DBus.Error.NameHasNoOwner" => {}
                             Err(error) => {
                                 eprintln!("\nCould not resolve advertised name {name}: {error}");
                             }
@@ -394,7 +394,7 @@ async fn service_is_active(bus: &BusAttachment, service: &Service) -> Result<boo
             Ok(owner) if owner == service.announcement.sender => return Ok(true),
             Ok(_) => {}
             Err(BusError::RemoteError(error))
-                if error == "org.freedesktop.DBus.Error.NameHasNoOwner" => {}
+                if error.error_name == "org.freedesktop.DBus.Error.NameHasNoOwner" => {}
             Err(error) => return Err(error),
         }
     }

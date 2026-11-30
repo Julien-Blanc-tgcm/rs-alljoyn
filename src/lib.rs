@@ -12,11 +12,12 @@ mod service_value;
 pub use alljoyn_macros::{alljoyn_service, alljoyn_service_impl, AllJoynValue};
 pub use body::{parse_signature, SignatureType, Value};
 pub use bus::{
-    AboutAnnouncement, AboutAnnouncementReceiver, AboutObjectDescription, BusAttachment, BusError,
-    CancelFindAdvertisedNameReply, DiscoveryEvent, DiscoveryReceiver, FindAdvertisedNameReply,
-    ProxyObject, ReleaseNameReply, RequestNameReply, RouterInfo, SessionJoinRequest,
-    SessionOptions, SessionPortEvent, SessionPortReceiver, SignalReceiver,
-    REQUEST_NAME_ALLOW_REPLACEMENT, REQUEST_NAME_DO_NOT_QUEUE, REQUEST_NAME_REPLACE_EXISTING,
+    AboutAnnouncement, AboutAnnouncementReceiver, AboutObjectDescription, AllJoynErrorKind,
+    BusAttachment, BusError, CancelFindAdvertisedNameReply, DiscoveryEvent, DiscoveryReceiver,
+    FindAdvertisedNameReply, ProxyObject, ReleaseNameReply, RemoteError, RemoteErrorKind,
+    RequestNameReply, RouterInfo, SessionJoinRequest, SessionOptions, SessionPortEvent,
+    SessionPortReceiver, SignalReceiver, StandardErrorKind, REQUEST_NAME_ALLOW_REPLACEMENT,
+    REQUEST_NAME_DO_NOT_QUEUE, REQUEST_NAME_REPLACE_EXISTING,
 };
 pub use encoder::{encode_body, EncodeError};
 pub use message::{Endian, HeaderField, Message, MessageType};

@@ -244,6 +244,27 @@ Si l'appel renvoie `BusError::RemoteError`, vérifie notamment le nom d'interfac
 le membre, le chemin, la signature et le fait que le proxy a été créé avec le
 `SessionId` obtenu par `join_session`.
 
+L'erreur distante expose son nom d'origine (`error_name`), son texte éventuel
+(`message`) et sa classification (`kind`). Les erreurs D-Bus standard sont
+classées dans `RemoteErrorKind::Standard`; les noms AllJoyn connus, notamment
+`org.alljoyn.Bus.ErStatus`, `org.alljoyn.Daemon.ErStatus` et
+`org.alljoyn.Error.*`, sont classés dans `RemoteErrorKind::AllJoyn`. Les noms
+inconnus et le texte du pair sont conservés sans traduction :
+
+```rust,ignore
+if let Err(BusError::RemoteError(error)) = result {
+    eprintln!("{}: {}", error.error_name, error.message.as_deref().unwrap_or(""));
+}
+```
+
+Les refus reçus pendant `Hello` sont exposés sous
+`BusError::RouterRejected(RemoteError)` avec les mêmes détails.
+
+La classification suit les noms d'erreur standard du
+[protocole D-Bus](https://dbus.freedesktop.org/doc/dbus-specification.html)
+et les noms `ErStatus` déclarés par
+[AllJoyn Core](https://github.com/alljoyn/core-alljoyn/blob/master/alljoyn_core/inc/alljoyn/AllJoynStd.h).
+
 ## Recevoir un signal du service
 
 Après avoir rejoint la session, inscris une règle de signal avec l'émetteur,

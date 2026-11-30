@@ -33,6 +33,110 @@ pub const REQUEST_NAME_ALLOW_REPLACEMENT: u32 = 0x1;
 pub const REQUEST_NAME_REPLACE_EXISTING: u32 = 0x2;
 pub const REQUEST_NAME_DO_NOT_QUEUE: u32 = 0x4;
 
+/// Well-known D-Bus error names. Unrecognized names keep their exact value in
+/// [`RemoteError::error_name`] and are classified as `Other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StandardErrorKind {
+    Failed,
+    NoMemory,
+    ServiceUnknown,
+    NameHasNoOwner,
+    NoReply,
+    IoError,
+    BadAddress,
+    NotSupported,
+    LimitsExceeded,
+    AccessDenied,
+    AuthFailed,
+    NoServer,
+    Timeout,
+    NoNetwork,
+    AddressInUse,
+    Disconnected,
+    InvalidArgs,
+    FileNotFound,
+    FileExists,
+    UnknownMethod,
+    UnknownObject,
+    UnknownInterface,
+    UnknownProperty,
+    PropertyReadOnly,
+    TimedOut,
+    MatchRuleNotFound,
+    MatchRuleInvalid,
+    SpawnExecFailed,
+    SpawnForkFailed,
+    SpawnChildExited,
+    SpawnChildSignaled,
+    SpawnFailed,
+    SpawnFailedToSetup,
+    SpawnConfigInvalid,
+    SpawnServiceNotValid,
+    SpawnServiceNotFound,
+    SpawnPermissionsInvalid,
+    SpawnFileInvalid,
+    SpawnNoMemory,
+    UnixProcessIdUnknown,
+    InvalidSignature,
+    InvalidFileContent,
+    SelinuxSecurityContextUnknown,
+    AdtAuditDataUnknown,
+    ObjectPathInUse,
+    InconsistentMessage,
+    InteractiveAuthorizationRequired,
+    NotContainer,
+    Other,
+}
+
+/// Error-name families used by the AllJoyn core and standard services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AllJoynErrorKind {
+    BusStatus,
+    DaemonStatus,
+    Redirect,
+    Service,
+    Other,
+}
+
+/// Classifies a remote error while retaining its original name and text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RemoteErrorKind {
+    Standard(StandardErrorKind),
+    AllJoyn(AllJoynErrorKind),
+    Application,
+}
+
+/// Error reply details, retaining the remote name and its optional text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteError {
+    /// Exact error name from the D-Bus header, or a placeholder if absent.
+    pub error_name: String,
+    /// Optional human-readable text from the first string body argument.
+    pub message: Option<String>,
+    /// Decode failure, if the remote error body was malformed.
+    pub body_decode_error: Option<String>,
+    /// Classification based on the error name; unknown names are preserved.
+    pub kind: RemoteErrorKind,
+}
+
+impl fmt::Display for RemoteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.error_name)?;
+        if let Some(message) = &self.message {
+            write!(f, ": {message}")?;
+        }
+        if let Some(error) = &self.body_decode_error {
+            write!(f, " (could not decode remote error body: {error})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RemoteError {}
+
 #[derive(Debug)]
 pub enum BusError {
     AlreadyStarted,
@@ -46,8 +150,8 @@ pub enum BusError {
     IncomingClosed,
     IncomingLagged(u64),
     Authentication(String),
-    RouterRejected(String),
-    RemoteError(String),
+    RouterRejected(RemoteError),
+    RemoteError(RemoteError),
     InvalidRouterReply(&'static str),
     InvalidDiscoverySignal(&'static str),
     InvalidAboutAnnouncement(&'static str),
@@ -81,8 +185,8 @@ impl fmt::Display for BusError {
                 write!(f, "incoming message receiver lagged by {count} messages")
             }
             Self::Authentication(reason) => write!(f, "router authentication failed: {reason}"),
-            Self::RouterRejected(reason) => write!(f, "router rejected Hello: {reason}"),
-            Self::RemoteError(name) => write!(f, "remote method failed: {name}"),
+            Self::RouterRejected(error) => write!(f, "router rejected Hello: {error}"),
+            Self::RemoteError(error) => write!(f, "remote method failed: {error}"),
             Self::InvalidRouterReply(reason) => write!(f, "invalid router reply: {reason}"),
             Self::InvalidDiscoverySignal(reason) => {
                 write!(f, "invalid AllJoyn discovery signal: {reason}")
@@ -136,6 +240,7 @@ impl std::error::Error for BusError {
             Self::Encode(error) => Some(error),
             Self::Decode(error) => Some(error),
             Self::Io(error) => Some(error),
+            Self::RouterRejected(error) | Self::RemoteError(error) => Some(error),
             _ => None,
         }
     }
@@ -613,13 +718,7 @@ impl ProxyObject<'_> {
             .await?;
 
         if reply.message_type == MessageType::Error {
-            let name = reply.fields.iter().find_map(|field| match field {
-                HeaderField::ErrorName(name) => Some(name.as_str()),
-                _ => None,
-            });
-            return Err(BusError::RemoteError(
-                name.unwrap_or("unknown remote error").to_owned(),
-            ));
+            return Err(remote_error(&reply));
         }
         if reply.message_type != MessageType::MethodReturn {
             return Err(BusError::InvalidRouterReply(
@@ -1852,22 +1951,116 @@ fn parse_empty_method_reply(message: Message) -> Result<(), BusError> {
 }
 
 fn remote_error(message: &Message) -> BusError {
-    let name = message.fields.iter().find_map(|field| match field {
-        HeaderField::ErrorName(name) => Some(name.as_str()),
+    BusError::RemoteError(remote_error_details(message))
+}
+
+fn remote_error_details(message: &Message) -> RemoteError {
+    let error_name = message
+        .fields
+        .iter()
+        .find_map(|field| match field {
+            HeaderField::ErrorName(name) => Some(name.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "unknown remote error".to_owned());
+    let (message_text, body_decode_error) = match message.decode_body() {
+        Ok(mut values) => {
+            let message = if values.is_empty() {
+                None
+            } else {
+                match values.remove(0) {
+                    crate::Value::String(message) => Some(message),
+                    _ => None,
+                }
+            };
+            (message, None)
+        }
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let kind = classify_remote_error(&error_name);
+    RemoteError {
+        error_name,
+        message: message_text,
+        body_decode_error,
+        kind,
+    }
+}
+
+fn classify_remote_error(name: &str) -> RemoteErrorKind {
+    const DBUS_ERROR_PREFIX: &str = "org.freedesktop.DBus.Error.";
+    if let Some(name) = name.strip_prefix(DBUS_ERROR_PREFIX) {
+        let standard_error = match name {
+            "Failed" => StandardErrorKind::Failed,
+            "NoMemory" => StandardErrorKind::NoMemory,
+            "ServiceUnknown" => StandardErrorKind::ServiceUnknown,
+            "NameHasNoOwner" => StandardErrorKind::NameHasNoOwner,
+            "NoReply" => StandardErrorKind::NoReply,
+            "IOError" => StandardErrorKind::IoError,
+            "BadAddress" => StandardErrorKind::BadAddress,
+            "NotSupported" => StandardErrorKind::NotSupported,
+            "LimitsExceeded" => StandardErrorKind::LimitsExceeded,
+            "AccessDenied" => StandardErrorKind::AccessDenied,
+            "AuthFailed" => StandardErrorKind::AuthFailed,
+            "NoServer" => StandardErrorKind::NoServer,
+            "Timeout" => StandardErrorKind::Timeout,
+            "NoNetwork" => StandardErrorKind::NoNetwork,
+            "AddressInUse" => StandardErrorKind::AddressInUse,
+            "Disconnected" => StandardErrorKind::Disconnected,
+            "InvalidArgs" => StandardErrorKind::InvalidArgs,
+            "FileNotFound" => StandardErrorKind::FileNotFound,
+            "FileExists" => StandardErrorKind::FileExists,
+            "UnknownMethod" => StandardErrorKind::UnknownMethod,
+            "UnknownObject" => StandardErrorKind::UnknownObject,
+            "UnknownInterface" => StandardErrorKind::UnknownInterface,
+            "UnknownProperty" => StandardErrorKind::UnknownProperty,
+            "PropertyReadOnly" => StandardErrorKind::PropertyReadOnly,
+            "TimedOut" => StandardErrorKind::TimedOut,
+            "MatchRuleNotFound" => StandardErrorKind::MatchRuleNotFound,
+            "MatchRuleInvalid" => StandardErrorKind::MatchRuleInvalid,
+            "Spawn.ExecFailed" => StandardErrorKind::SpawnExecFailed,
+            "Spawn.ForkFailed" => StandardErrorKind::SpawnForkFailed,
+            "Spawn.ChildExited" => StandardErrorKind::SpawnChildExited,
+            "Spawn.ChildSignaled" => StandardErrorKind::SpawnChildSignaled,
+            "Spawn.Failed" => StandardErrorKind::SpawnFailed,
+            "Spawn.FailedToSetup" => StandardErrorKind::SpawnFailedToSetup,
+            "Spawn.ConfigInvalid" => StandardErrorKind::SpawnConfigInvalid,
+            "Spawn.ServiceNotValid" => StandardErrorKind::SpawnServiceNotValid,
+            "Spawn.ServiceNotFound" => StandardErrorKind::SpawnServiceNotFound,
+            "Spawn.PermissionsInvalid" => StandardErrorKind::SpawnPermissionsInvalid,
+            "Spawn.FileInvalid" => StandardErrorKind::SpawnFileInvalid,
+            "Spawn.NoMemory" => StandardErrorKind::SpawnNoMemory,
+            "UnixProcessIdUnknown" => StandardErrorKind::UnixProcessIdUnknown,
+            "InvalidSignature" => StandardErrorKind::InvalidSignature,
+            "InvalidFileContent" => StandardErrorKind::InvalidFileContent,
+            "SELinuxSecurityContextUnknown" => StandardErrorKind::SelinuxSecurityContextUnknown,
+            "AdtAuditDataUnknown" => StandardErrorKind::AdtAuditDataUnknown,
+            "ObjectPathInUse" => StandardErrorKind::ObjectPathInUse,
+            "InconsistentMessage" => StandardErrorKind::InconsistentMessage,
+            "InteractiveAuthorizationRequired" => {
+                StandardErrorKind::InteractiveAuthorizationRequired
+            }
+            "NotContainer" => StandardErrorKind::NotContainer,
+            _ => StandardErrorKind::Other,
+        };
+        return RemoteErrorKind::Standard(standard_error);
+    }
+
+    let alljoyn_error = match name {
+        "org.alljoyn.Bus.ErStatus" => Some(AllJoynErrorKind::BusStatus),
+        "org.alljoyn.Daemon.ErStatus" => Some(AllJoynErrorKind::DaemonStatus),
+        "org.alljoyn.error.redirect" => Some(AllJoynErrorKind::Redirect),
+        name if name.starts_with("org.alljoyn.Error.") => Some(AllJoynErrorKind::Service),
+        name if name.starts_with("org.alljoyn.") => Some(AllJoynErrorKind::Other),
         _ => None,
-    });
-    BusError::RemoteError(name.unwrap_or("unknown remote error").to_owned())
+    };
+    alljoyn_error
+        .map(RemoteErrorKind::AllJoyn)
+        .unwrap_or(RemoteErrorKind::Application)
 }
 
 fn parse_hello_reply(message: &Message, serial: u32) -> Result<String, BusError> {
     if message.message_type == MessageType::Error {
-        let name = message.fields.iter().find_map(|field| match field {
-            HeaderField::ErrorName(name) => Some(name.as_str()),
-            _ => None,
-        });
-        return Err(BusError::RouterRejected(
-            name.unwrap_or("unknown AllJoyn error").to_owned(),
-        ));
+        return Err(BusError::RouterRejected(remote_error_details(message)));
     }
     if message.message_type != MessageType::MethodReturn
         || !message.fields.iter().any(
@@ -2324,7 +2517,7 @@ async fn fail_pending(inner: &Inner) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Endian, HeaderField, Message};
+    use crate::{Endian, HeaderField, Message, Value};
 
     fn method_call(serial: u32) -> Message {
         Message {
@@ -2354,6 +2547,139 @@ mod tests {
             ],
             body: body.to_vec(),
         }
+    }
+
+    fn error_reply(error_name: &str, message: Option<&str>) -> Message {
+        let mut fields = vec![HeaderField::ErrorName(error_name.to_owned())];
+        let body = if let Some(message) = message {
+            fields.push(HeaderField::Signature("s".to_owned()));
+            crate::encode_body(Endian::Little, "s", &[Value::String(message.to_owned())]).unwrap()
+        } else {
+            Vec::new()
+        };
+        Message {
+            endian: Endian::Little,
+            message_type: MessageType::Error,
+            flags: 0,
+            version: 1,
+            serial: 101,
+            fields,
+            body,
+        }
+    }
+
+    #[test]
+    fn remote_errors_preserve_standard_error_text() {
+        let error = remote_error_details(&error_reply(
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            Some("The requested member does not exist"),
+        ));
+        assert_eq!(
+            error.kind,
+            RemoteErrorKind::Standard(StandardErrorKind::UnknownMethod)
+        );
+        assert_eq!(
+            error.message.as_deref(),
+            Some("The requested member does not exist")
+        );
+        assert_eq!(
+            error.to_string(),
+            "org.freedesktop.DBus.Error.UnknownMethod: The requested member does not exist"
+        );
+
+        let unknown =
+            remote_error_details(&error_reply("org.freedesktop.DBus.Error.FutureError", None));
+        assert_eq!(
+            unknown.kind,
+            RemoteErrorKind::Standard(StandardErrorKind::Other)
+        );
+        assert_eq!(unknown.message, None);
+        assert_eq!(unknown.error_name, "org.freedesktop.DBus.Error.FutureError");
+
+        let mut malformed = error_reply("org.freedesktop.DBus.Error.Failed", None);
+        malformed
+            .fields
+            .push(HeaderField::Signature("u".to_owned()));
+        let malformed = remote_error_details(&malformed);
+        assert!(malformed.body_decode_error.is_some());
+        assert_eq!(malformed.error_name, "org.freedesktop.DBus.Error.Failed");
+    }
+
+    #[test]
+    fn remote_errors_classify_alljoyn_names_without_losing_text() {
+        let error = remote_error_details(&error_reply(
+            "org.alljoyn.Bus.ErStatus",
+            Some("ER_BUS_JOINSESSION_REPLY_NO_SESSION"),
+        ));
+        assert_eq!(
+            error.kind,
+            RemoteErrorKind::AllJoyn(AllJoynErrorKind::BusStatus)
+        );
+        assert_eq!(
+            error.message.as_deref(),
+            Some("ER_BUS_JOINSESSION_REPLY_NO_SESSION")
+        );
+
+        let service_error = remote_error_details(&error_reply(
+            "org.alljoyn.Error.LanguageNotSupported",
+            Some("The language specified is not supported"),
+        ));
+        assert_eq!(
+            service_error.kind,
+            RemoteErrorKind::AllJoyn(AllJoynErrorKind::Service)
+        );
+        assert_eq!(
+            service_error.message.as_deref(),
+            Some("The language specified is not supported")
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_call_returns_structured_remote_error_details() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let bus = BusAttachment::new();
+        bus.connect_stream(client).await.unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let request = read_message(&mut server).await.unwrap();
+            let reply = Message {
+                endian: Endian::Little,
+                message_type: MessageType::Error,
+                flags: 0,
+                version: 1,
+                serial: request.serial + 1,
+                fields: vec![
+                    HeaderField::ErrorName("org.alljoyn.Bus.ErStatus".to_owned()),
+                    HeaderField::ReplySerial(request.serial),
+                    HeaderField::Signature("s".to_owned()),
+                ],
+                body: crate::encode_body(
+                    Endian::Little,
+                    "s",
+                    &[Value::String("session join rejected".to_owned())],
+                )
+                .unwrap(),
+            };
+            server.write_all(&reply.encode().unwrap()).await.unwrap();
+        });
+
+        let error = bus
+            .proxy_object(":service.1", "/test")
+            .call_method("org.example.Service", "Fail", "", &[])
+            .await
+            .unwrap_err();
+        let BusError::RemoteError(error) = error else {
+            panic!("expected a structured remote error");
+        };
+        assert_eq!(error.error_name, "org.alljoyn.Bus.ErStatus");
+        assert_eq!(
+            error.kind,
+            RemoteErrorKind::AllJoyn(AllJoynErrorKind::BusStatus)
+        );
+        assert_eq!(error.message.as_deref(), Some("session join rejected"));
+
+        server_task.await.unwrap();
+        bus.disconnect().await;
     }
 
     fn method_return_u32(serial: u32, value: u32) -> Message {
