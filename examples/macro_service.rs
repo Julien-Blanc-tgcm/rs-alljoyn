@@ -57,6 +57,11 @@ impl MacroService {
         )])
     }
 
+    #[alljoyn_method(interface = "org.example.MacroService.Diagnostics", name = "GetHealth")]
+    async fn get_health(&self) -> Result<bool, String> {
+        Ok(true)
+    }
+
     #[alljoyn_signal(interface = "org.example.MacroService", name = "StatusChanged")]
     async fn status_changed(&self, bus: &BusAttachment, status: u32) -> Result<(), BusError> {
         unreachable!("the macro generates the signal body")
@@ -141,6 +146,15 @@ mod tests {
     struct NestedState(ServiceState, Vec<String>);
 
     fn call(member: &str, signature: &str, arguments: &[Value]) -> Message {
+        call_on_interface("org.example.MacroService", member, signature, arguments)
+    }
+
+    fn call_on_interface(
+        interface: &str,
+        member: &str,
+        signature: &str,
+        arguments: &[Value],
+    ) -> Message {
         Message {
             endian: Endian::Little,
             message_type: MessageType::MethodCall,
@@ -149,7 +163,7 @@ mod tests {
             serial: 7,
             fields: vec![
                 HeaderField::Path("/org/example/MacroService".to_owned()),
-                HeaderField::Interface("org.example.MacroService".to_owned()),
+                HeaderField::Interface(interface.to_owned()),
                 HeaderField::Member(member.to_owned()),
                 HeaderField::Sender(":client.1".to_owned()),
                 HeaderField::Signature(signature.to_owned()),
@@ -162,6 +176,10 @@ mod tests {
     fn generated_introspection_includes_method_and_signal_signatures() {
         let xml = MacroService::alljoyn_introspection_xml();
         assert!(xml.contains("<node name=\"/org/example/MacroService\">"));
+        assert!(xml.contains("<interface name=\"org.example.MacroService\">"));
+        assert!(xml.contains(
+            "<interface name=\"org.example.MacroService.Diagnostics\"><method name=\"GetHealth\">"
+        ));
         assert!(xml.contains("<method name=\"Echo\">"));
         assert!(xml.contains(
             "<method name=\"Add\"><arg name=\"left\" type=\"u\" direction=\"in\"/><arg name=\"right\" type=\"u\" direction=\"in\"/>"
@@ -175,6 +193,23 @@ mod tests {
         ));
         assert!(xml.contains("<arg type=\"a{sv}\" direction=\"out\"/>"));
         assert!(xml.contains("<signal name=\"StatusChanged\"><arg name=\"status\" type=\"u\"/>"));
+    }
+
+    #[tokio::test]
+    async fn generated_dispatch_supports_multiple_interfaces_on_the_same_path() {
+        let (client, mut server) = tokio::io::duplex(8192);
+        let bus = BusAttachment::new();
+        bus.connect_stream(client).await.unwrap();
+
+        let call = call_on_interface("org.example.MacroService.Diagnostics", "GetHealth", "", &[]);
+        assert!(MacroService.dispatch_alljoyn(&bus, &call).await.unwrap());
+        let reply = read_message(&mut server).await.unwrap();
+        assert_eq!(
+            reply.field(8),
+            Some(&HeaderField::Signature("b".to_owned()))
+        );
+        assert_eq!(reply.decode_body().unwrap(), [Value::Boolean(true)]);
+        bus.disconnect().await;
     }
 
     #[tokio::test]

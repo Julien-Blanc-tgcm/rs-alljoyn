@@ -41,6 +41,13 @@ session, prend et annonce le nom, puis publie les interfaces par
 nom et délie le port. Le répartiteur répond également à
 `org.freedesktop.DBus.Introspectable.Introspect`.
 
+Chaque méthode ou signal peut déclarer son interface dans son attribut. La
+macro regroupe les interfaces distinctes et les expose toutes sur le chemin
+unique défini par `#[alljoyn_service]`. L'exemple
+[`macro_service.rs`](../examples/macro_service.rs) expose ainsi
+`org.example.MacroService` et `org.example.MacroService.Diagnostics` sur
+`/org/example/MacroService`.
+
 La boucle Tokio reste sous le contrôle de l'application afin qu'elle puisse
 choisir comment traiter les événements de session et quand s'arrêter :
 
