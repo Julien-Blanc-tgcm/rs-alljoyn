@@ -125,10 +125,12 @@ cargo run --example standalone_console
   `About.Announce`, rejoint leur session, lit leurs interfaces par introspection
   et permet d'appeler leurs méthodes.
 - `standalone_console` : la même console, avec le routeur `alljoyn-router`
-  embarqué dans le même processus (aucun daemon externe requis ; un premier
-  argument facultatif choisit l'adresse d'écoute du routeur embarqué, les
-  arguments suivants sont des pairs à rejoindre en relais bus-à-bus —
-  `alljoyn-daemon` compris).
+  embarqué dans le même processus (aucun daemon externe requis ; le routeur
+  embarqué active le service de noms IP et écoute `0.0.0.0:9955` par défaut
+  pour découvrir les nœuds de routage du réseau — `alljoyn-daemon` compris —
+  et établir les relais bus-à-bus vers eux ; un premier argument facultatif
+  choisit l'adresse d'écoute du routeur embarqué, les arguments suivants sont
+  des pairs à rejoindre explicitement en relais bus-à-bus).
 - `discover_and_introspect` : découverte de services et introspection typée.
 - `expose_service` : service bas niveau (port de session, nom de bus, annonce
   About, distribution manuelle des appels).
