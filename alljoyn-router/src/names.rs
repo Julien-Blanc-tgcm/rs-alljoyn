@@ -112,31 +112,37 @@ impl NameTable {
         }
     }
 
-    /// Applies a `ReleaseName` from `client`. Returns the reply code, plus the
-    /// advertised transport if a name being advertised was released; the next
-    /// queued requester, if any, is promoted to owner.
-    pub(crate) fn release(&mut self, name: &str, client: &str) -> (u32, Option<u16>) {
+    /// Applies a `ReleaseName` from `client`. Returns the reply code, the
+    /// advertised transport if a name being advertised was released, and the
+    /// next queued requester promoted to owner, if any.
+    pub(crate) fn release(
+        &mut self,
+        name: &str,
+        client: &str,
+    ) -> (u32, Option<u16>, Option<String>) {
         match self.names.get(name) {
             Some(entry) if entry.owner == client => {
                 let lost = entry.advertised_transport;
                 self.names.remove(name);
-                self.promote_waiter(name);
-                (RELEASE_RELEASED, lost)
+                let promoted = self.promote_waiter(name);
+                (RELEASE_RELEASED, lost, promoted)
             }
-            Some(_) => (RELEASE_NOT_OWNER, None),
-            None => (RELEASE_NON_EXISTENT, None),
+            Some(_) => (RELEASE_NOT_OWNER, None, None),
+            None => (RELEASE_NON_EXISTENT, None, None),
         }
     }
 
-    /// Promotes the next queued requester of `name` to owner. The promoted
-    /// client loses its `REPLACE_EXISTING` flag: it must re-request with the
-    /// flag to be stealable again.
-    fn promote_waiter(&mut self, name: &str) {
+    /// Promotes the next queued requester of `name` to owner and returns the
+    /// promoted client, if any. The promoted client loses its
+    /// `REPLACE_EXISTING` flag: it must re-request with the flag to be
+    /// stealable again.
+    fn promote_waiter(&mut self, name: &str) -> Option<String> {
         let request = self
             .queues
             .get_mut(name)
             .and_then(|queue| queue.pop_front());
         if let Some(request) = request {
+            let promoted = request.client.clone();
             self.names.insert(
                 name.to_owned(),
                 NameEntry {
@@ -145,15 +151,30 @@ impl NameTable {
                     advertised_transport: None,
                 },
             );
+            return Some(promoted);
         }
         if self.queues.get(name).is_some_and(VecDeque::is_empty) {
             self.queues.remove(name);
         }
+        None
     }
 
     /// Returns the unique name owning `name`, if any.
     pub(crate) fn owner(&self, name: &str) -> Option<&str> {
         self.names.get(name).map(|entry| entry.owner.as_str())
+    }
+
+    /// The well-known names owned by `client`, sorted; used to build the
+    /// `ExchangeNames` snapshots sent to relay peers.
+    pub(crate) fn aliases_of(&self, owner: &str) -> Vec<String> {
+        let mut aliases: Vec<String> = self
+            .names
+            .iter()
+            .filter(|(_, entry)| entry.owner == owner)
+            .map(|(name, _)| name.clone())
+            .collect();
+        aliases.sort();
+        aliases
     }
 
     /// Whether `name` currently has an owner.
@@ -255,6 +276,42 @@ impl NameTable {
         finders
     }
 
+    /// Records a name imported from another routing node. `owner` is a relay
+    /// virtual client name; `transport` is reported in discovery signals.
+    /// Returns `true` when the entry was inserted or changed.
+    pub(crate) fn import(&mut self, name: &str, owner: &str, transport: u16) -> bool {
+        if let Some(entry) = self.names.get(name) {
+            if entry.owner == owner && entry.advertised_transport == Some(transport) {
+                return false;
+            }
+        }
+        self.names.insert(
+            name.to_owned(),
+            NameEntry {
+                owner: owner.to_owned(),
+                flags: 0,
+                advertised_transport: Some(transport),
+            },
+        );
+        true
+    }
+
+    /// Removes a name owned by `owner`; returns the advertised transport if
+    /// the removed entry was being advertised.
+    pub(crate) fn remove_owned(&mut self, name: &str, owner: &str) -> Option<u16> {
+        if self
+            .names
+            .get(name)
+            .is_some_and(|entry| entry.owner == owner)
+        {
+            self.names
+                .remove(name)
+                .and_then(|entry| entry.advertised_transport)
+        } else {
+            None
+        }
+    }
+
     /// Cleans up every registration of a disconnecting client: owned names,
     /// queued requests and discovery subscriptions. Returns the names it was
     /// advertising with their transports, so the router can report
@@ -335,20 +392,20 @@ mod tests {
 
         assert_eq!(
             table.release("org.example.Test", ":b.1"),
-            (RELEASE_NOT_OWNER, None)
+            (RELEASE_NOT_OWNER, None, None)
         );
         assert_eq!(
             table.release("org.example.Test", ":a.1"),
-            (RELEASE_RELEASED, None)
+            (RELEASE_RELEASED, None, Some(":b.1".to_owned()))
         );
         assert_eq!(table.owner("org.example.Test"), Some(":b.1"));
         assert_eq!(
             table.release("org.example.Test", ":b.1"),
-            (RELEASE_RELEASED, None)
+            (RELEASE_RELEASED, None, None)
         );
         assert_eq!(
             table.release("org.example.Test", ":b.1"),
-            (RELEASE_NON_EXISTENT, None)
+            (RELEASE_NON_EXISTENT, None, None)
         );
     }
 

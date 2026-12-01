@@ -53,7 +53,7 @@ impl HeaderField {
             Self::Sender(_) => 7,
             Self::Signature(_) => 8,
             Self::UnixFds(_) => 9,
-            Self::SessionId(_) => 13,
+            Self::SessionId(_) => 19,
         }
     }
 }

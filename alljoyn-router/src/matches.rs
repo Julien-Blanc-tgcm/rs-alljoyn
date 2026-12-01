@@ -6,8 +6,11 @@ use alljoyn_wire::{HeaderField, Message, MessageType};
 ///
 /// Unknown keys (for example `arg0='...'`) are accepted and ignored; malformed
 /// `key='value'` pairs reject the whole rule.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct MatchRule {
+    /// The rule as written by the client, used when synchronizing rules to
+    /// other routing nodes over a relay link.
+    raw: String,
     kind: Option<String>,
     interface: Option<String>,
     member: Option<String>,
@@ -16,9 +19,30 @@ pub(crate) struct MatchRule {
     sessionless: Option<bool>,
 }
 
+impl PartialEq for MatchRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.interface == other.interface
+            && self.member == other.member
+            && self.sender == other.sender
+            && self.path == other.path
+            && self.sessionless == other.sessionless
+    }
+}
+
+impl Eq for MatchRule {}
+
 impl MatchRule {
+    /// The rule as written by the client.
+    pub(crate) fn raw(&self) -> &str {
+        &self.raw
+    }
+
     pub(crate) fn parse(rule: &str) -> Option<Self> {
-        let mut parsed = Self::default();
+        let mut parsed = Self {
+            raw: rule.to_owned(),
+            ..Self::default()
+        };
         for pair in rule.split(',') {
             let pair = pair.trim();
             if pair.is_empty() {
