@@ -1,21 +1,31 @@
 use alljoyn_router::{Router, TraceLevel};
 
+/// Parsed command line of the router daemon.
+struct Arguments {
+    address: String,
+    relays: Vec<String>,
+    level: Option<TraceLevel>,
+    discovery: bool,
+}
+
 /// Parses the command line: an optional listen address, the addresses of
-/// routing nodes to connect to as relay links, and verbosity flags
-/// (`-v`/`--verbose`, `-vv`/`--debug`, `--trace`). The trace level can also
-/// be set with the `ALLJOYN_ROUTER_TRACE` (or `ALLJOYN_TRACE`) environment
-/// variable, which [`Router::bind`] applies; an explicit flag takes
-/// precedence over it.
-fn parse_arguments() -> Result<(String, Vec<String>, Option<TraceLevel>), String> {
+/// routing nodes to connect to as relay links, the discovery and verbosity
+/// flags (`--no-discovery`, `-v`/`--verbose`, `-vv`/`--debug`, `--trace`).
+/// The trace level can also be set with the `ALLJOYN_ROUTER_TRACE` (or
+/// `ALLJOYN_TRACE`) environment variable, which [`Router::bind`] applies; an
+/// explicit flag takes precedence over it.
+fn parse_arguments() -> Result<Arguments, String> {
     let mut address: Option<String> = None;
     let mut relays: Vec<String> = Vec::new();
     let mut verbose_count = 0u32;
+    let mut discovery = true;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "-h" | "--help" => {
                 print_help();
                 std::process::exit(0);
             }
+            "--no-discovery" => discovery = false,
             "-v" | "--verbose" => verbose_count += 1,
             "-vv" | "--debug" => verbose_count = verbose_count.max(2),
             "--trace" => verbose_count = verbose_count.max(3),
@@ -32,11 +42,12 @@ fn parse_arguments() -> Result<(String, Vec<String>, Option<TraceLevel>), String
         2 => Some(TraceLevel::Debug),
         _ => Some(TraceLevel::Trace),
     };
-    Ok((
-        address.unwrap_or_else(|| "127.0.0.1:9955".to_owned()),
+    Ok(Arguments {
+        address: address.unwrap_or_else(|| "127.0.0.1:9955".to_owned()),
         relays,
         level,
-    ))
+        discovery,
+    })
 }
 
 fn print_help() {
@@ -44,10 +55,13 @@ fn print_help() {
         "Usage: alljoyn-router [OPTIONS] [ADDRESS [RELAY...]]\n\
          \n\
          Runs an AllJoyn TCP message router listening on ADDRESS (default\n\
-         127.0.0.1:9955) and optionally connects to RELAY addresses as\n\
-         bus-to-bus links.\n\
+         127.0.0.1:9955), discovers other routing nodes on the local\n\
+         network with the AllJoyn name service (UDP multicast\n\
+         224.0.0.113:9956), and optionally connects to RELAY addresses as\n\
+         explicit bus-to-bus links.\n\
          \n\
          Options:\n\
+           --no-discovery  disable the name service\n\
            -v, --verbose   trace lifecycle events (info)\n\
            -vv, --debug    also trace routing decisions (debug)\n\
            --trace         also trace every message (trace)\n\
@@ -62,13 +76,13 @@ fn print_help() {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (address, relays, level) = parse_arguments().map_err(|error| {
+    let arguments = parse_arguments().map_err(|error| {
         eprintln!("{error}");
         eprintln!("Run with --help for usage.");
         error
     })?;
-    let router = Router::bind(address.as_str()).await?;
-    if let Some(level) = level {
+    let router = Router::bind(arguments.address.as_str()).await?;
+    if let Some(level) = arguments.level {
         router.set_trace_level(level);
     }
     println!(
@@ -76,7 +90,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         router.local_addr()?,
         router.global_guid()
     );
-    for target in &relays {
+    if arguments.discovery {
+        match router.enable_discovery().await {
+            Ok(()) => println!("Name service enabled on 224.0.0.113:9956"),
+            Err(error) => eprintln!("Name service disabled ({error})"),
+        }
+    }
+    for target in &arguments.relays {
         match tokio::time::timeout(
             std::time::Duration::from_secs(10),
             router.connect_relay(target.as_str()),

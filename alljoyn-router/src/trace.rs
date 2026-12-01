@@ -106,8 +106,7 @@ fn level() -> TraceLevel {
 /// variable when it is set and valid; an invalid value downgrades tracing to
 /// [`TraceLevel::Error`] and reports why on stderr.
 pub(crate) fn init_from_env() {
-    let value = std::env::var("ALLJOYN_ROUTER_TRACE")
-        .or_else(|_| std::env::var("ALLJOYN_TRACE"));
+    let value = std::env::var("ALLJOYN_ROUTER_TRACE").or_else(|_| std::env::var("ALLJOYN_TRACE"));
     let Some(value) = value.ok() else {
         return;
     };
@@ -162,11 +161,11 @@ macro_rules! t_trace {
     ($($arg:tt)*) => { $crate::trace::log($crate::trace::TraceLevel::Trace, format_args!($($arg)*)) };
 }
 
-pub(crate) use t_error as error;
-pub(crate) use t_warn as warn;
-pub(crate) use t_info as info;
 pub(crate) use t_debug as debug;
+pub(crate) use t_error as error;
+pub(crate) use t_info as info;
 pub(crate) use t_trace as trace;
+pub(crate) use t_warn as warn;
 
 /// Builds a compact, single-line description of a message for the trace
 /// output: type, interface and member (or error name), destination, sender,

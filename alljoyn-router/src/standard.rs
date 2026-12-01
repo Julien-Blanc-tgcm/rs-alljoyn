@@ -253,6 +253,7 @@ async fn build_response(
                     source: source.to_owned(),
                 });
             }
+            crate::discovery::ensure_interest_links(inner).await;
             let mut announcements = Vec::new();
             if parsed.wants_sessionless() {
                 let cache = inner.sessionless_cache.lock().await;
@@ -388,14 +389,25 @@ async fn build_response(
             let [Value::String(prefix)] = args.as_slice() else {
                 return (invalid_args(source, request), Vec::new());
             };
-            let already_discovering = inner.names.lock().await.find(prefix, source);
+            // The reference `AllJoynObj::FindAdvertisedName` appends the name
+            // service wildcard to the requested string before storing or
+            // forwarding it, so an empty request discovers every name and a
+            // prefix discovers everything under it.
+            let pattern = crate::discovery::discovery_pattern(prefix);
+            let already_discovering = inner.names.lock().await.find(&pattern, source);
             if already_discovering {
                 return (
                     method_return(source, request, "u", u32_body(FIND_ALREADY_DISCOVERING)),
                     Vec::new(),
                 );
             }
-            let matches = inner.names.lock().await.advertised_matching_prefix(prefix);
+            crate::discovery::send_find(inner, &pattern).await;
+            crate::discovery::ensure_interest_links(inner).await;
+            let matches = inner
+                .names
+                .lock()
+                .await
+                .advertised_matching_prefix(&pattern);
             let announcements = matches
                 .into_iter()
                 .map(|(name, transport)| {
@@ -406,7 +418,7 @@ async fn build_response(
                             "FoundAdvertisedName",
                             &name,
                             transport,
-                            prefix,
+                            &pattern,
                             source,
                         ),
                     )
@@ -553,7 +565,8 @@ async fn build_response(
             let [Value::String(prefix)] = args.as_slice() else {
                 return (invalid_args(source, request), Vec::new());
             };
-            let cancelled = inner.names.lock().await.cancel_find(prefix, source);
+            let pattern = crate::discovery::discovery_pattern(prefix);
+            let cancelled = inner.names.lock().await.cancel_find(&pattern, source);
             (
                 method_return(
                     source,
@@ -570,9 +583,7 @@ async fn build_response(
             Vec::new(),
         ),
         _ => {
-            trace::warn!(
-                "no handler for bus service call to {interface}.{member} from {source}"
-            );
+            trace::warn!("no handler for bus service call to {interface}.{member} from {source}");
             (
                 error_reply(
                     source,
@@ -843,10 +854,8 @@ async fn join_session(
         return (invalid_args(source, request), Vec::new());
     };
     let Some(host_unique) = crate::resolve_destination(inner, host).await else {
-        return (
-            join_failed_reply(source, request, crate::sessions::DISPOSITION_NO_SESSION),
-            Vec::new(),
-        );
+        return crate::discovery::join_discovered(inner, source, request, host, *port, options)
+            .await;
     };
     let relay_link = inner.relays.lock().await.manages(&host_unique);
     if let Some(link_id) = relay_link {
@@ -934,7 +943,7 @@ pub(crate) fn discovery_signal(
             &[
                 string_value(name),
                 Value::UInt16(transport),
-                string_value(prefix),
+                string_value(crate::discovery::strip_wildcard(prefix)),
             ],
         ),
     }

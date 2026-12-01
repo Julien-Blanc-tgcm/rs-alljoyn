@@ -6,8 +6,10 @@
 //! `org.alljoyn.Bus` name and discovery methods, sessionless/
 //! global-broadcast signal flooding, match-rule based signal delivery, a
 //! replayable sessionless signal cache, hosted sessions (bind, join with
-//! host acceptance, leave, session-scoped signal delivery), and bus-to-bus
-//! relaying over TCP (see [`relay`]).
+//! host acceptance, leave, session-scoped signal delivery), bus-to-bus
+//! relaying over TCP (see [`relay`]), and discovery of routing nodes on the
+//! local network with the version 0 IP name service of the reference
+//! implementation (see [`discovery`]).
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -17,6 +19,7 @@ use std::{
         atomic::{AtomicU32, Ordering},
         Arc,
     },
+    time::Instant,
 };
 
 use tokio::{
@@ -31,6 +34,7 @@ use alljoyn_wire::{
     read_message, DecodeError, EncodeError, Endian, HeaderField, Message, MessageType, Value,
 };
 
+mod discovery;
 mod matches;
 mod names;
 mod relay;
@@ -43,6 +47,7 @@ pub use trace::TraceLevel;
 const DBUS_SERVICE: &str = "org.freedesktop.DBus";
 const DBUS_PEER_SERVICE: &str = "org.freedesktop.DBus.Peer";
 const ALLJOYN_BUS_SERVICE: &str = "org.alljoyn.Bus";
+const ALLJOYN_DAEMON_SERVICE: &str = "org.alljoyn.Daemon";
 
 const SIGNAL_FLAG_SESSIONLESS: u8 = 0x10;
 const SIGNAL_FLAG_GLOBAL_BROADCAST: u8 = 0x20;
@@ -141,6 +146,11 @@ struct RouterInner {
     remote_sessions: Mutex<relay::RemoteSessions>,
     pending_relay_replies: Mutex<HashMap<(String, u32), oneshot::Sender<Message>>>,
     sync_events: broadcast::Sender<relay::SyncEvent>,
+    discovered: Mutex<discovery::DiscoveredPeers>,
+    discovery_commands: Mutex<Option<mpsc::Sender<discovery::Command>>>,
+    /// Last dial attempt per peer controller name; used to rate-limit the
+    /// interest-driven relay link establishment.
+    link_attempts: Mutex<HashMap<String, Instant>>,
     events: broadcast::Sender<RouterEvent>,
 }
 
@@ -186,6 +196,9 @@ impl Router {
                 remote_sessions: Mutex::new(relay::RemoteSessions::new()),
                 pending_relay_replies: Mutex::new(HashMap::new()),
                 sync_events: broadcast::channel(128).0,
+                discovered: Mutex::new(discovery::DiscoveredPeers::new()),
+                discovery_commands: Mutex::new(None),
+                link_attempts: Mutex::new(HashMap::new()),
                 events,
             }),
         })
@@ -213,6 +226,12 @@ impl Router {
         trace::set(level);
     }
 
+    /// The shared router state; used by the test helpers.
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> Arc<RouterInner> {
+        Arc::clone(&self.inner)
+    }
+
     /// Connects this router to a peer routing node as the outbound side of a
     /// bus-to-bus relay link, and returns the link endpoint name: the peer's
     /// controller name `:{peerShortGuid}.1` derived from the GUID the peer
@@ -228,6 +247,25 @@ impl Router {
         A: ToSocketAddrs,
     {
         relay::connect(&self.inner, address).await
+    }
+
+    /// Enables discovery of routing nodes on the local network with the
+    /// version 0 IP name service of the reference implementation: the
+    /// router joins the AllJoyn multicast group, periodically announces the
+    /// well-known names its clients advertise, answers and emits `WhoHas`
+    /// questions, and remembers discovered peers. A local client joining a
+    /// session hosted by a name that only exists on a discovered peer then
+    /// automatically establishes a relay link to that peer, exactly like the
+    /// reference daemon dials addresses reported by its name service.
+    ///
+    /// The port announced to the peers is the TCP listener port of this
+    /// router; bind the listener on a routable interface for peers to be
+    /// able to dial back. Discovery is a no-op until this method is called.
+    pub async fn enable_discovery(&self) -> Result<(), RouterError> {
+        let port = self.local_addr()?.port();
+        discovery::enable(&self.inner, port)
+            .await
+            .map_err(RouterError::Io)
     }
 
     /// Accepts clients forever. Each connection is handled in its own task;
@@ -366,9 +404,7 @@ where
         unique_name: endpoint_name.clone(),
     });
     if is_relay_link {
-        trace::info!(
-            "relay link established with {endpoint_name} (local name {assigned_name})"
-        );
+        trace::info!("relay link established with {endpoint_name} (local name {assigned_name})");
     } else {
         trace::info!("client connected as {assigned_name}");
         let _ = inner.sync_events.send(relay::SyncEvent::NameChanged {
@@ -893,7 +929,11 @@ async fn route_message(
                         .map(|(_, sender)| sender.clone())
                         .collect::<Vec<_>>()
                 };
-                trace::trace!("delivering broadcast to {} client(s): {}", recipients.len(), trace::describe(&message));
+                trace::trace!(
+                    "delivering broadcast to {} client(s): {}",
+                    recipients.len(),
+                    trace::describe(&message)
+                );
                 for recipient in recipients {
                     let _ = recipient.send(message.clone()).await;
                 }
@@ -1284,7 +1324,6 @@ mod tests {
             .request_name("org.example.Service", 0)
             .await
             .unwrap();
-
         let (reply, mut discovery) = finder.find_advertised_name("org.example").await.unwrap();
         assert_eq!(reply, FindAdvertisedNameReply::Success);
 

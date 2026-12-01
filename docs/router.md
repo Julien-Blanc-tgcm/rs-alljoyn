@@ -69,6 +69,7 @@ Le crate est découpé en modules :
 | `matches.rs` | Parsing des match rules D-Bus et évaluation contre les signaux |
 | `sessions.rs` | Registre des sessions : ports liés, membres, ids de session |
 | `relay.rs` | Relais bus-à-bus : liens vers les nœuds de routage pairs (routeurs de cette implémentation ou `alljoyn-daemon`), interface `org.alljoyn.Daemon`, synchronisation des noms et des match rules, sessions distantes (voir ci-dessous) |
+| `discovery.rs` | Service de noms IP version 0 de la référence : annonces et questions multicast, table des pairs découverts, établissement automatique des liens de relais vers les sessions distantes (voir ci-dessous) |
 
 L'état du routeur vit dans `RouterInner`, une structure partagée dont chaque
 table est protégée par un `Mutex` Tokio :
@@ -157,12 +158,17 @@ par `org.alljoyn.Bus.SessionLostWithReason` (`uu`) sur `/org/alljoyn/Bus`.
 | Méthode | Notes |
 | --- | --- |
 | `AdvertiseName` / `CancelAdvertiseName` (`sq`) | Annonce d'un nom possédé ; erreur `AccessDenied` sinon |
-| `FindAdvertisedName` / `CancelFindAdvertisedName` (`s`) | Abonnement par préfixe, avec rejeu des annonces déjà connues |
+| `FindAdvertisedName` / `CancelFindAdvertisedName` (`s`) | Abonnement par motif : la chaîne reçue est complétée par le wildcard du service de noms (`""` découvre tout, `org.example` découvre tout ce qui commence par `org.example`) puis stockée ainsi, comme `AllJoynObj::FindAdvertisedName` ; les annonces déjà connues sont rejouées à l'abonnement |
 | `Ping` (`su` → `u`) | Présence du nom : 1 = joignable, 4 = inconnu, 6 = propriétaire déconnecté ; le timeout est accepté mais ignoré (vérification d'état immédiate) |
 
 Les signaux de découverte sont émis sur le chemin `/org/alljoyn/Bus`,
 interface `org.alljoyn.Bus`, signature `sqs` (nom, transport, préfixe
-correspondant).
+correspondant). Le troisième argument est la chaîne de recherche brute du
+client, sans l'astérisque final : le routeur stocke le motif complet
+(`org.example*`) en interne mais le coupe à son dernier `*` avant l'émission,
+comme `AllJoynObj::SendFoundAdvertisedName`, pour qu'un abonné `find("")`
+reçoive une chaîne vide et qu'un client filtrant sur le préfixe demandé voie
+passer les événements.
 
 ## Match rules et livraison des signaux
 
@@ -294,15 +300,122 @@ d'un troisième routeur à travers deux liens.
 ### Écarts documentés par rapport à la référence
 
 - La référence remplit ses tables de noms via son service de noms UDP et
-  n'envoie `ExchangeNames` qu'aux liens pré-v12 ; cette implémentation, sans
-  service de noms UDP, envoie un instantané `ExchangeNames` à l'établissement
-  de chaque lien et complète avec un tirage `ListNames`/`GetNameOwner`.
+  n'envoie `ExchangeNames` qu'aux liens pré-v12 ; cette implémentation envoie
+  un instantané `ExchangeNames` à l'établissement de chaque lien et complète
+  avec un tirage `ListNames`/`GetNameOwner`. La référence garde les noms
+  découverts par le service de noms dans la carte interne de `AllJoynObj`, en
+  dehors de la table des noms du bus ; ici, les noms découverts sont importés
+  dans la table des noms avec le nom de contrôleur du pair comme propriétaire,
+  ce qui les rend résolubles par `GetNameOwner` et routables dès que le lien
+  existe (cf. la section découverte).
 - Les sessions à plusieurs sauts sont refusées : une requête `AttachSession`
   dont l'hôte résout vers un nom géré par un autre lien reçoit le code 2.
 - `GetSessionInfo` répond une liste de membres vide.
 - `ProbeReq` n'est acquitté que par un `ProbeAck` (les noms ne sont pas
   re-annoncés à la demande).
 - Authentification TCP limitée à `ANONYMOUS`.
+
+## Découverte réseau (service de noms IP version 0)
+
+La découverte des nœuds de routage pairs reproduit la version 0 du service de
+noms IP du daemon de référence (`NameServiceUdp`), activée par défaut dans le
+daemon (`--no-discovery` pour la désactiver) et depuis la librairie par
+`Router::enable_discovery()` avant `Router::run`.
+
+### Fil de paquets
+
+- Le routeur joint le groupe multicast `224.0.0.113` sur le port UDP `9956`,
+  avec réutilisation d'adresse pour coexister avec d'autres daemons sur la
+  même machine.
+- **Annonces** (`IsAt`, TTL 120 s, comme `DEFAULT_DURATION` de la
+  référence) : toutes les 5 s et après chaque
+  changement de noms locaux, le routeur publie les noms well-known
+  advertisables de ses clients (hors les services de bus du routeur lui-même
+  — `org.freedesktop.DBus`, `org.alljoyn.Bus`, `org.alljoyn.Daemon` — hors
+  noms importés du relais ou de la découverte et hors noms partageant son
+  préfixe de GUID). Les services des périphériques sous `org.alljoyn.`
+  (About, Config, ...) sont annoncés et importés normalement, comme dans la
+  référence. L'adresse du pair est déduite de la source du datagramme, ou du
+  champ IPv4 optionnel du paquet.
+- **Questions** (`WhoHas`) : un `FindAdvertisedName` local déclenche une rafale
+  de 3 questions espacées d'1 s, avec wildcards `*` et `?` selon la sémantique
+  de la référence ; les pairs répondent directement aux noms qu'ils
+  annoncent.
+- Les paquets marqués `U` (émissions de compatibilité des services de noms
+  plus récents) sont acceptés en réception, ainsi que les paquets de version
+  1 (endpoints R4/U4/R6/U6 et transport mask), que les daemons de référence
+  modernes émettent sur le même port en plus du v0 marqué `U` ; les réponses
+  v1 sont normalisées vers leur endpoint TCP IPv4 (transport mask `TCP`, pas
+  de repli sur l'adresse source, comme dans `HandleProtocolAnswer` de la
+  référence). Un paquet d'une version supérieure est ignoré avec une trace
+  DEBUG contenant le dump hexadécimal du datagramme. Voir la documentation
+  du module `discovery.rs` pour les détails de trame.
+
+### Table des pairs et jointure de sessions
+
+Les noms reçus alimentent la table des pairs (GUID, adresse TCP annoncée,
+noms), avec expiration après 120 s de silence (balayage toutes les 5 s) et
+signaux `LostAdvertisedName` aux abonnés locaux. Ce délai reproduit la
+durée de vie `DEFAULT_DURATION` de la référence, dont les daemons
+retransmettent leurs annonces toutes les `RETRANSMIT_TIME` (~40 s) : un
+délai plus court expirerait un pair sain entre deux annonces, ce qui se
+voyait comme des cycles `LostAdvertisedName`/`FoundAdvertisedName` fictifs
+côté console. Comme la référence (`QUESTION_TIME` = `DEFAULT_DURATION / 4`,
+`QUESTION_MODULUS` = 10), un pair silencieux depuis plus de 30 s est
+ressonné par une question `WhoHas` unicast (au maximum une toutes les 10 s)
+avant d'être déclaré perdu : sa réponse rafraîchit son entrée.
+
+Chaque nom découvert est aussi importé dans la table des noms du bus, avec le
+**nom de contrôleur** du pair (`:{shortGuid}.1`) comme propriétaire — le même
+identifiant qu'un lien de relais vers ce pair utilise. Les noms ainsi exposés
+sont visibles localement : `FindAdvertisedName` les rejoue et les signale aux
+abonnés (transport TCP), `GetNameOwner` répond avec le nom de contrôleur du
+pair (comme la référence répond avec le nom du nœud distant une fois son
+format connu), et un routage vers l'un de ces noms résout vers le lien une
+fois celui-ci établi. Les noms déjà possédés localement ne sont jamais volés
+(par premier arrivant, premier servi) et les noms des nœuds des deux
+implémentations partageant un préfixe de GUID sont ignorés. À l'expiration du
+pair, ses noms importés sont retirés avec les signaux `LostAdvertisedName`
+correspondants.
+
+Quand un client joint une session hébergée par un nom que seul un pair
+découvert annonce, le routeur diale automatiquement l'adresse annoncée,
+établit le lien de relais (même négociation qu'un lien statique) puis poursuit
+la jointure à travers le lien, comme le fait le thread
+`JoinSessionThread::RunJoin` de la référence avec les adresses rapportées par
+son service de noms.
+
+### Liens établis par intérêt
+
+La jointure de session n'est pas le seul motif d'établir un lien : dès qu'un
+client local manifeste de l'intérêt pour le trafic distant — une match rule
+active (`AddMatch`, ce qui couvre `who_implements` et les annonces About) ou
+un abonnement de découverte actif (`FindAdvertisedName`) — le routeur diale
+un lien de relais vers chaque pair découvert. C'est la condition nécessaire
+pour que la diffusion des signaux sessionless de la référence
+(`SessionlessObj::SendMatchingThroughEndpoint`) fasse transiter les
+annonces About des périphériques d'un réseau vers les clients de l'autre :
+sans lien, aucune règle ne peut être synchronisée au pair et aucun `Announce`
+ne peut franchir la frontière.
+
+Les tentatives sont limitées : un pair déjà lié est ignoré (la table des
+liens fait foi) et un pair injoignable n'est pas redialé avant 60 s, afin de
+ne pas marteler un nœud qui refuse les liens (par exemple un périphérique
+non-routeur). Chaque tentative trace `connecting to routing node <guid> at
+<adresse> for local interest` en INFO, et l'issue du dial est tracée en INFO
+(succès) ou WARN (échec). Sans découverte activée, ce mécanisme est
+inactif : le routeur reste un concentrateur purement local.
+
+### Écarts par rapport à la version 0 de la référence
+
+- La version 2 du service de noms (mDNS sur le port 5353, avec burst
+  identifiers et rafraîchissements unicast) n'est pas implémentée ; deux
+  routeurs de cette implémentation se découvrent donc entre eux, mais pas
+  avec un daemon de référence qui n'émet qu'en version 2.
+- Les sondes de maintien (`QUESTION_TIME`) sont reproduites sous forme de
+  questions `WhoHas` unicast, mais pas la déduplication des réponses de la
+  référence : les annonces périodiques et l'expiration par TTL tiennent le
+  rôle complémentaire.
 
 ## Limites actuelles
 
@@ -317,6 +430,9 @@ d'un troisième routeur à travers deux liens.
   signaux, les règles dupliquées et les sessions ne traversent qu'un seul
   lien ; deux routeurs intermédiaires ne se voient pas à travers un tiers
   (les écarts restants sont listés dans la section relais).
+- Découverte réseau limitée aux versions 0 et 1 du service de noms IP sur
+  le port 9956 (pas de version 2 mDNS, cf. la section dédiée) : seuls les
+  pairs annonçant un endpoint TCP IPv4 sont rejoints.
 - Clés `argN` des match rules ignorées ; les serials des signaux rejoués du
   cache gardent leur valeur d'origine.
 - Le cache sessionless n'est pas purgé à la déconnexion de l'émetteur.
@@ -331,7 +447,17 @@ complet des sessions (bind, join accepté/refusé, signaux de session dans les
 deux sens, leave, `SessionLost` à la déconnexion de l'hôte). Deux scénarios
 couvrent le relais bus-à-bus entre deux routeurs : découverte, annonce,
 appel, session et perte de session de bout en bout, puis synchronisation des
-match rules avec une annonce tardive. Les lancer avec :
+match rules avec une annonce tardive. Le module `discovery.rs` ajoute ses
+propres tests : encodage/décodage des paquets du service de noms (y compris
+les paquets marqués `U`, les paquets de version 1 et le rejet des versions
+inconnues), sémantique des
+wildcards, table des pairs (trouvés, perdus, retirés, expiration), notification
+des abonnés de la découverte via une vraie connexion TCP, exposition locale
+des noms découverts à un client en recherche globale (livraison, propriétaire
+résolu par `GetNameOwner`, rejeu à un abonnement tardif), établissement d'un
+lien de relais vers un pair découvert dès qu'un client a une match rule
+(liens par intérêt) et échange de paquets sur le multicast réel. Les lancer
+avec :
 
 ```sh
 cargo test -p alljoyn-router

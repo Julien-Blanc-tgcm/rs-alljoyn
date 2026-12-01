@@ -303,9 +303,7 @@ where
     trace::debug!("connected to relay peer, starting handshake");
     let (local_endpoint, peer_guid) =
         handshake_as_client(&mut stream, &inner.guid, &inner.router_name()).await?;
-    trace::debug!(
-        "relay handshake completed: peer {peer_guid}, local endpoint {local_endpoint}"
-    );
+    trace::debug!("relay handshake completed: peer {peer_guid}, local endpoint {local_endpoint}");
     if peer_guid == inner.guid {
         return Err(RouterError::InvalidHandshake(
             "router cannot establish a relay link to itself",
@@ -1346,7 +1344,10 @@ async fn handle_attach_session(
         "link {link_id}: joiner {src} attached to session {session_id} (host {host}, port {port})"
     );
     let members = inner.sessions.lock().await.members(session_id);
-    let members: Vec<String> = members.into_iter().filter(|member| *member != host).collect();
+    let members: Vec<String> = members
+        .into_iter()
+        .filter(|member| *member != host)
+        .collect();
     let mut values = vec![
         Value::UInt32(crate::sessions::DISPOSITION_OK),
         Value::UInt32(session_id),
@@ -1440,9 +1441,7 @@ pub(crate) async fn join_remote(
         );
     };
     let serial = inner.forward_serial();
-    trace::info!(
-        "link {link_id}: joining remote session on host {host} port {port} for {source}"
-    );
+    trace::info!("link {link_id}: joining remote session on host {host} port {port} for {source}");
     let (reply_tx, reply_rx) = oneshot::channel();
     {
         let mut pending = inner.pending_relay_replies.lock().await;
@@ -1513,9 +1512,7 @@ pub(crate) async fn join_remote(
         );
     };
     if *reply_code != crate::sessions::DISPOSITION_OK {
-        trace::warn!(
-            "link {link_id}: remote join rejected with disposition {reply_code}"
-        );
+        trace::warn!("link {link_id}: remote join rejected with disposition {reply_code}");
         return (
             standard::join_failed_reply(source, request, *reply_code),
             Vec::new(),

@@ -25,6 +25,10 @@ pairs à rejoindre en relais bus-à-bus (voir plus bas) :
 cargo run -p alljoyn-router -- 127.0.0.1:9956 127.0.0.1:9955
 ```
 
+La découverte réseau des nœuds de routage pairs est activée par défaut (voir
+[Découverte réseau](#découverte-réseau)) ; l'option `--no-discovery` la
+désactive.
+
 ### Librairie
 
 ```rust
@@ -40,7 +44,10 @@ async fn main() -> Result<(), alljoyn_router::RouterError> {
 ```
 
 Pour relier deux routeurs, appeler `Router::connect_relay(address)` **avant**
-`Router::run` (voir [Relais bus-à-bus](#relais-bus-à-bus)).
+`Router::run` (voir [Relais bus-à-bus](#relais-bus-à-bus)). Pour découvrir les
+nœuds de routage du réseau local et joindre automatiquement leurs sessions,
+appeler `Router::enable_discovery()` **avant** `Router::run` (voir
+[Découverte réseau](#découverte-réseau)).
 
 `Router::subscribe()` expose les événements de cycle de vie des connexions
 (`RouterEvent::ClientConnected`, `ClientDisconnected`, `ConnectionError`).
@@ -89,6 +96,11 @@ tests et exemples d'utiliser le routeur embarqué sans dépendance supplémentai
   `alljoyn-daemon` de référence ; les clients de chaque côté découvrent les
   services de l'autre, leur adressent des appels et rejoignent leurs
   sessions (voir plus bas).
+- **Découverte réseau** : avec le service de noms IP version 0 de la
+  référence (`Router::enable_discovery`, activé par défaut dans le daemon),
+  le routeur annonce ses noms et découvre les nœuds de routage pairs en
+  multicast ; un `JoinSession` visant un nom annoncé uniquement par un pair
+  établit automatiquement un lien de relais vers lui (voir plus bas).
 
 ## Match rules
 
@@ -205,6 +217,33 @@ troisième routeur à travers deux liens, et les sessions multi-sauts sont
 refusées). Le délai de réponse du pair est de 5 secondes pour les requêtes
 de noms et de 10 secondes pour `AttachSession`.
 
+## Découverte réseau
+
+`Router::enable_discovery()` (ou le défaut du daemon) démarre le service de
+noms IP version 0 du daemon de référence : le routeur joint le groupe
+multicast `224.0.0.113` (port UDP `9956`) et
+
+- publie toutes les 5 s, et après chaque changement de noms locaux, les noms
+  well-known advertisables de ses clients (TTL 30 s) ;
+- répond aux questions `WhoHas` des pairs (émises par leur
+  `FindAdvertisedName`, avec wildcards `*`/`?`) pour les noms qu'il annonce ;
+- pose ses propres questions quand un client local appelle
+  `FindAdvertisedName`, et alimente la table des pairs avec les annonces
+  reçues (expiration après 30 s de silence, signaux `LostAdvertisedName`) ;
+- établit automatiquement un lien de relais vers un pair découvert quand un
+  client local joint une session hébergée par un nom que seul ce pair
+  annonce, puis poursuit la jointure à travers le lien.
+
+Les paquets marqués `U` (compatibilité des services de noms plus récents) sont
+acceptés, ainsi que les paquets de version 1 du service de noms (endpoints
+R4/U4/R6/U6 et transport mask), que les daemons de référence modernes émettent
+sur le même port ; les réponses v1 sont normalisées vers leur endpoint TCP
+IPv4. La version 2 mDNS du service de noms n'est pas encore implémentée et
+constitue une limite connue. Un paquet d'une version supérieure est ignoré
+avec une trace DEBUG contenant son dump hexadécimal. Le détail du fil de
+paquets et des écarts est dans
+[`docs/router.md`](../docs/router.md), section « Découverte réseau ».
+
 ## Cache sessionless
 
 Les signaux sessionless (annonces `About.Announce` notamment) sont conservés
@@ -225,19 +264,24 @@ malgré tout. Limitations connues :
 cargo test -p alljoyn-router
 ```
 
-Tests unitaires (`names`, `matches`, `sessions`, `relay`) et tests
+Tests unitaires (`names`, `matches`, `sessions`, `relay`, `discovery`) et tests
 d'intégration TCP utilisant le client `alljoyn` : routage client à client,
 noms well-known, découverte, match rules, rejeu sessionless, cycle complet
 des sessions (bind, join accepté/refusé, signaux de session, leave, perte de
 session à la déconnexion de l'hôte) et relais bus-à-bus entre deux routeurs
 (découverte, annonce, appel, session et perte de session de bout en bout ;
-synchronisation des match rules avec annonce tardive).
+synchronisation des match rules avec annonce tardive). Le module `discovery`
+couvre en plus la trame du service de noms (paquets marqués `U`, paquets de
+version 1, versions inconnues, wildcards), la table des pairs et la
+notification des abonnés à travers une vraie connexion TCP.
 
 ## Feuille de route
 
 - Authentification au-delà d'`ANONYMOUS`.
 - Négociation des options de session et signaux
   `SessionMemberAdded`/`SessionMemberRemoved`.
+- Service de noms version 2 (mDNS sur le port 5353) pour l'interopérabilité
+  avec les daemons de référence qui n'émettent qu'en version 2.
 
 ## Licence
 

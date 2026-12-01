@@ -47,6 +47,7 @@ version = "0.1.0"
 dependencies = [
  "alljoyn",
  "alljoyn-wire",
+ "socket2",
  "tokio",
  "uuid",
 ]

@@ -25,13 +25,17 @@ protocolaire et rester couverts par des tests ciblés.
   `sessionless='t'`) et sessions hébergées (`BindSessionPort`/`JoinSession`
   avec `AcceptSession` côté hôte — délai 5 s —, `LeaveSession`, signaux
   `SessionJoined`/`SessionLostWithReason`, livraison des signaux de session
-  aux membres via le champ `SessionId`) et relais bus-à-bus (liens vers des
+  aux membres via le champ `SessionId`), relais bus-à-bus (liens vers des
   nœuds de routage AllJoyn — routeurs de cette implémentation ou
   `alljoyn-daemon` de référence — via l'interface `org.alljoyn.Daemon` de la
-  référence, avec noms, appels et sessions de part et d'autre du lien).
+  référence, avec noms, appels et sessions de part et d'autre du lien) et
+  découverte réseau des nœuds de routage pairs (service de noms IP version 0
+  multicast de la référence ; un `JoinSession` visant un nom uniquement
+  annoncé par un pair établit automatiquement un lien de relais vers lui).
   Modules : `lib.rs` (routage), `names.rs` (table
   de noms), `standard.rs` (services de bus), `matches.rs` (règles),
-  `sessions.rs` (registre de sessions), `relay.rs` (relais bus-à-bus).
+  `sessions.rs` (registre de sessions), `relay.rs` (relais bus-à-bus),
+  `discovery.rs` (service de noms IP version 0).
   Guide dédié : `docs/router.md` ; référence du crate :
   `alljoyn-router/README.md`.
 - `src/bus.rs` : connexion Tokio, appels/réponses, découverte, annonces About,

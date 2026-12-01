@@ -221,6 +221,12 @@ impl NameTable {
             .and_then(|entry| entry.advertised_transport.take())
     }
 
+    /// Whether at least one client is discovering advertised names; used to
+    /// decide whether discovered peers must be linked for local interest.
+    pub(crate) fn has_finders(&self) -> bool {
+        !self.finders.is_empty()
+    }
+
     /// Registers a `FindAdvertisedName` subscription. Returns `true` when the
     /// same client already subscribed to the same prefix.
     pub(crate) fn find(&mut self, prefix: &str, client: &str) -> bool {
@@ -239,9 +245,10 @@ impl NameTable {
             .is_some_and(|prefixes| prefixes.remove(prefix))
     }
 
-    /// Currently advertised names matching a discovery prefix, sorted, with
+    /// Currently advertised names matching a discovery pattern, sorted, with
     /// their transports. Used to replay existing advertisements when a client
-    /// starts discovering.
+    /// starts discovering. Patterns follow the reference `WildcardMatch`
+    /// semantics (a trailing `*` covers the rest of the name).
     pub(crate) fn advertised_matching_prefix(&self, prefix: &str) -> Vec<(String, u16)> {
         let mut matches: Vec<_> = self
             .names
@@ -249,7 +256,7 @@ impl NameTable {
             .filter_map(|(name, entry)| {
                 entry
                     .advertised_transport
-                    .filter(|_| name.starts_with(prefix))
+                    .filter(|_| crate::discovery::wildcard_match(name, prefix))
                     .map(|transport| (name.clone(), transport))
             })
             .collect();
@@ -257,10 +264,11 @@ impl NameTable {
         matches
     }
 
-    /// Discovery subscriptions matching `name`, sorted by (client, prefix).
+    /// Discovery subscriptions matching `name`, sorted by (client, pattern).
     /// Each returned pair identifies who must receive a
     /// `FoundAdvertisedName` / `LostAdvertisedName` signal and with which
-    /// prefix as third argument.
+    /// pattern as third argument. Patterns follow the reference
+    /// `WildcardMatch` semantics.
     pub(crate) fn matching_finders(&self, name: &str) -> Vec<(String, String)> {
         let mut finders: Vec<(String, String)> = self
             .finders
@@ -268,12 +276,28 @@ impl NameTable {
             .flat_map(|(client, prefixes)| {
                 prefixes
                     .iter()
-                    .filter(|prefix| name.starts_with(prefix.as_str()))
+                    .filter(|prefix| crate::discovery::wildcard_match(name, prefix))
                     .map(|prefix| (client.clone(), prefix.clone()))
             })
             .collect();
         finders.sort();
         finders
+    }
+
+    /// Every advertised name with its owner and transport, in table order;
+    /// used by the name service to build the announcements sent to the
+    /// peers.
+    pub(crate) fn advertised_entries(&self) -> Vec<(String, String, u16)> {
+        self.names
+            .iter()
+            .filter_map(|(name, entry)| {
+                Some((
+                    name.clone(),
+                    entry.owner.clone(),
+                    entry.advertised_transport?,
+                ))
+            })
+            .collect()
     }
 
     /// Records a name imported from another routing node. `owner` is a relay
@@ -443,21 +467,21 @@ mod tests {
             AdvertiseOutcome::NotOwner
         );
 
-        table.find("org.example", ":b.1");
+        table.find("org.example*", ":b.1");
         assert_eq!(
-            table.advertised_matching_prefix("org.example"),
+            table.advertised_matching_prefix("org.example*"),
             vec![("org.example.Service".to_owned(), 0x0100)]
         );
         assert_eq!(
             table.matching_finders("org.example.Service"),
-            vec![(":b.1".to_owned(), "org.example".to_owned())]
+            vec![(":b.1".to_owned(), "org.example*".to_owned())]
         );
 
         assert_eq!(
             table.request("org.example.Service", REPLACE_EXISTING, ":b.1"),
             (REQUEST_PRIMARY_OWNER, Some(0x0100))
         );
-        assert!(table.advertised_matching_prefix("org.example").is_empty());
+        assert!(table.advertised_matching_prefix("org.example*").is_empty());
 
         assert_eq!(table.cancel_advertise("org.example.Service", ":b.1"), None);
     }
@@ -468,7 +492,7 @@ mod tests {
         table.request("org.example.Service", 0, ":a.1");
         table.advertise("org.example.Service", 0x0004, ":a.1");
         table.request("org.example.Other", 0, ":b.1");
-        table.find("org.example", ":a.1");
+        table.find("org.example*", ":a.1");
 
         let lost = table.remove_client(":a.1");
         assert_eq!(lost, vec![("org.example.Service".to_owned(), 0x0004)]);

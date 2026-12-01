@@ -11,6 +11,8 @@ use std::collections::HashMap;
 pub(crate) const DISPOSITION_OK: u32 = 1;
 /// Reply disposition when the target host, port or session does not exist.
 pub(crate) const DISPOSITION_NO_SESSION: u32 = 2;
+/// The host router could not be reached (`ER_ALLJOYN_JOINSESSION_REPLY_CONNECT_FAILED`).
+pub(crate) const DISPOSITION_CONNECT_FAILED: u32 = 4;
 /// Reply disposition when the host rejected the join request (or did not
 /// answer `AcceptSession` in time).
 pub(crate) const DISPOSITION_REJECTED: u32 = 5;
