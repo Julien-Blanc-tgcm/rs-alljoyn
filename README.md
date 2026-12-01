@@ -10,9 +10,10 @@ Le projet repose sur [Tokio](https://tokio.rs) et vise en priorité l'interopér
 - **Client asynchrone** (`src/bus.rs`) : connexion TCP, appels de méthodes (avec timeouts optionnels via `*_with_timeout`), découverte de noms annoncés, annonces About (y compris sessionless rejouées), sessions, signaux, proxy d'objets et gestion des erreurs distantes classifiées.
 - **Routeur AllJoyn** (`alljoyn-router`) : routeur TCP en développement
   incrémental (librairie + daemon), avec noms well-known, découverte,
-  match rules, cache/rejeu des signaux sessionless et sessions hébergées
-  (bind/join/leave avec acceptation de l'hôte) ; voir
-  [`docs/router.md`](docs/router.md).
+  match rules, cache/rejeu des signaux sessionless, sessions hébergées
+  (bind/join/leave avec acceptation de l'hôte), ping de présence et relais
+  bus-à-bus vers d'autres nœuds de routage AllJoyn, dont le
+  `alljoyn-daemon` de référence ; voir [`docs/router.md`](docs/router.md).
 - **Services** (`src/service.rs`, `src/service_value.rs`) : enregistrement de services, introspection et conversions entre valeurs Rust et AllJoyn (structs, dictionnaires, variants).
 - **Macros déclaratives** :
   - `alljoyn-macros` : déclarer des services (`#[alljoyn_service]`, `#[alljoyn_service_impl]`) avec méthodes et signaux.
@@ -41,6 +42,15 @@ et la console se connectent dessus :
 
 ```sh
 cargo run -p alljoyn-router -- 127.0.0.1:9955
+```
+
+Plusieurs routeurs peuvent être reliés en relais bus-à-bus : les arguments
+placés après l'adresse d'écoute sont les adresses des nœuds de routage à
+rejoindre (routeurs de cette implémentation ou `alljoyn-daemon` de référence,
+voir [`docs/router.md`](docs/router.md)) :
+
+```sh
+cargo run -p alljoyn-router -- 127.0.0.1:9956 127.0.0.1:9955
 ```
 
 ## Démarrage
@@ -115,8 +125,12 @@ cargo run --example standalone_console
   `About.Announce`, rejoint leur session, lit leurs interfaces par introspection
   et permet d'appeler leurs méthodes.
 - `standalone_console` : la même console, avec le routeur `alljoyn-router`
-  embarqué dans le même processus (aucun daemon externe requis ; un argument
-  facultatif choisit l'adresse d'écoute du routeur embarqué).
+  embarqué dans le même processus (aucun daemon externe requis ; le routeur
+  embarqué active le service de noms IP et écoute `0.0.0.0:9955` par défaut
+  pour découvrir les nœuds de routage du réseau — `alljoyn-daemon` compris —
+  et établir les relais bus-à-bus vers eux ; un premier argument facultatif
+  choisit l'adresse d'écoute du routeur embarqué, les arguments suivants sont
+  des pairs à rejoindre explicitement en relais bus-à-bus).
 - `discover_and_introspect` : découverte de services et introspection typée.
 - `expose_service` : service bas niveau (port de session, nom de bus, annonce
   About, distribution manuelle des appels).
@@ -160,8 +174,11 @@ Implémentation incrémentale, en cours de développement :
   client comme côté routeur).
 - Le routeur couvre les noms well-known, la découverte, les match rules, le
   rejeu sessionless, les sessions hébergées et le ping de présence
-  (`org.alljoyn.Bus.Ping`) ; le relais bus-à-bus reste à implémenter
-  (voir [`docs/router.md`](docs/router.md)).
+  (`org.alljoyn.Bus.Ping`). Le relais bus-à-bus relie un routeur de cette
+  implémentation à d'autres nœuds de routage AllJoyn via l'interface
+  `org.alljoyn.Daemon` de la référence (noms, appels et sessions de part et
+  d'autre du lien), avec un maillage limité à un saut (voir
+  [`docs/router.md`](docs/router.md)).
 - `ProxyObject::introspect` renvoie le XML brut ; utiliser `alljoyn-introspection`
   pour l'obtenir en données typées.
 - Les macros de service ne prennent pas encore en charge les signaux ciblés sur

@@ -18,6 +18,17 @@ cargo run -p alljoyn-router -- 127.0.0.1:9955
 L'adresse d'écoute est facultative ; par défaut le daemon écoute sur
 `127.0.0.1:9955` (le port attendu par les exemples et la console du dépôt).
 
+Les arguments placés après l'adresse d'écoute sont les adresses de routeurs
+pairs à rejoindre en relais bus-à-bus (voir plus bas) :
+
+```sh
+cargo run -p alljoyn-router -- 127.0.0.1:9956 127.0.0.1:9955
+```
+
+La découverte réseau des nœuds de routage pairs est activée par défaut (voir
+[Découverte réseau](#découverte-réseau)) ; l'option `--no-discovery` la
+désactive.
+
 ### Librairie
 
 ```rust
@@ -32,8 +43,24 @@ async fn main() -> Result<(), alljoyn_router::RouterError> {
 }
 ```
 
+Pour relier deux routeurs, appeler `Router::connect_relay(address)` **avant**
+`Router::run` (voir [Relais bus-à-bus](#relais-bus-à-bus)). Pour découvrir les
+nœuds de routage du réseau local et joindre automatiquement leurs sessions,
+appeler `Router::enable_discovery()` **avant** `Router::run` (voir
+[Découverte réseau](#découverte-réseau)).
+
 `Router::subscribe()` expose les événements de cycle de vie des connexions
 (`RouterEvent::ClientConnected`, `ClientDisconnected`, `ConnectionError`).
+
+### Traçage console
+
+Le routeur trace sur stderr les erreurs, les événements et le flux de
+messages. Le niveau se règle par les options du daemon (`-v`, `-vv`,
+`--trace`), par la variable d'environnement `ALLJOYN_ROUTER_TRACE` (ou
+`ALLJOYN_TRACE` : nom de niveau `error|warn|info|debug|trace` ou valeur
+numérique `0-7`) ou par `Router::set_trace_level(alljoyn_router::TraceLevel::...)`.
+Par défaut, seuls les incidents sont affichés (`warn`). Le détail est dans
+[`docs/router.md`](../docs/router.md), section « Traçage console ».
 
 Le crate est réexporté par `alljoyn` (`alljoyn::Router`), ce qui permet aux
 tests et exemples d'utiliser le routeur embarqué sans dépendance supplémentaire.
@@ -63,6 +90,17 @@ tests et exemples d'utiliser le routeur embarqué sans dépendance supplémentai
   des connexions ; l'interface standard `org.freedesktop.DBus.Peer`
   (`Ping`, `GetMachineId`) est aussi servie, ce qui permet au keepalive du
   client `alljoyn` de fonctionner.
+- **Relais bus-à-bus** : un routeur de cette implémentation peut être relié
+  à un autre nœud de routage AllJoyn (`Router::connect_relay`, ou arguments
+  du daemon) — un autre routeur de cette implémentation ou un
+  `alljoyn-daemon` de référence ; les clients de chaque côté découvrent les
+  services de l'autre, leur adressent des appels et rejoignent leurs
+  sessions (voir plus bas).
+- **Découverte réseau** : avec le service de noms IP version 0 de la
+  référence (`Router::enable_discovery`, activé par défaut dans le daemon),
+  le routeur annonce ses noms et découvre les nœuds de routage pairs en
+  multicast ; un `JoinSession` visant un nom annoncé uniquement par un pair
+  établit automatiquement un lien de relais vers lui (voir plus bas).
 
 ## Match rules
 
@@ -121,6 +159,91 @@ sont retransmises à l'hôte mais non négociées (les options rejoignies sont
 toujours vides), `SessionMemberAdded`/`SessionMemberRemoved` ne sont pas émis,
 et le trafic de session reste le flux TCP du routeur (pas de canal dédié).
 
+## Relais bus-à-bus
+
+Un routeur de cette implémentation peut être relié à un autre nœud de routage
+AllJoyn par un **lien de relais** — un autre routeur de cette implémentation
+ou un `alljoyn-daemon` de référence : les clients de chaque côté découvrent
+les services de l'autre, leur adressent des appels et rejoignent leurs
+sessions. Le protocole suit l'interface `org.alljoyn.Daemon` de
+l'implémentation de référence (`AllJoynObj.cc`, chemin d'objet
+`/org/alljoyn/Bus`) ; le détail complet et les écarts documentés figurent
+dans [`docs/router.md`](../docs/router.md).
+
+Côté daemon, les arguments placés après l'adresse d'écoute sont les adresses
+des pairs à rejoindre ; côté librairie, appeler `Router::connect_relay`
+**avant** `Router::run` (la valeur de retour est le nom de contrôleur du
+pair) :
+
+```rust
+let router = Router::bind("127.0.0.1:9956").await?;
+let link = router.connect_relay("127.0.0.1:9955").await?;
+tokio::spawn(router.run());
+```
+
+Chaque lien est une paire de connexions en forme de client : le côté sortant
+compose l'adresse du pair et négocie l'authentification `ANONYMOUS` puis un
+`BusHello` ; le côté entrant est une connexion acceptée par le routeur pair
+dont le hello est un `BusHello`. Le connecteur adopte le nom unique généré
+par le routeur qui accepte (première valeur de la réponse `BusHello`), et le
+côté acceptant identifie le lien par le nom de contrôleur du pair
+`:{shortGuid}.1`. Les deux extrémités exécutent la même logique symétrique :
+
+- **Vrais noms** : les noms uniques traversent le lien tels quels, sans
+  renommage ni noms virtuels ; un nom distant est enregistré sur le lien qui
+  l'a annoncé pour que le trafic qui le vise reparte sur ce lien.
+- **Noms** : les changements de propriété de noms locaux (connexions,
+  `RequestName`/`ReleaseName`, promotions) sont propagés en signaux
+  `org.alljoyn.Daemon.NameChanged` ; à l'établissement d'un lien, chaque
+  côté envoie un instantané `ExchangeNames` puis tire les noms courants du
+  pair avec `ListNames`/`GetNameOwner`. Les noms importés sont signalés aux
+  abonnés de la découverte avec le transport `0xffff`.
+- **Match rules** : chaque `AddMatch`/`RemoveMatch` locale est dupliquée sur
+  les liens ; les signaux correspondants du pair sont re-filtrés localement.
+- **Sessions** : rejoindre une session de l'autre côté émet un appel
+  `org.alljoyn.Daemon.AttachSessionWithNames` ; l'id de session est alloué
+  par l'hôte après consultation `AcceptSession`, le rejoignant reflète la
+  session localement et traduit l'id dans les deux sens. Un départ passe par
+  le signal broadcast `DetachSession`, une fin de session par un
+  `SessionLostWithReason` adressé au rejoignant distant.
+- **Trafic** : appels, réponses, erreurs et signaux de session traversent le
+  lien avec leurs vrais noms ; les signaux broadcast/sessionless sont filtrés
+  (et mis en cache s'ils sont sessionless) côté destinataire.
+
+Les signaux inondés ne repartent jamais sur un lien et les changements de
+noms et de règles provoqués par un lien ne sont pas renvoyés à ce lien : le
+maillage reste à **un saut** (un client ne voit pas les services d'un
+troisième routeur à travers deux liens, et les sessions multi-sauts sont
+refusées). Le délai de réponse du pair est de 5 secondes pour les requêtes
+de noms et de 10 secondes pour `AttachSession`.
+
+## Découverte réseau
+
+`Router::enable_discovery()` (ou le défaut du daemon) démarre le service de
+noms IP version 0 du daemon de référence : le routeur joint le groupe
+multicast `224.0.0.113` (port UDP `9956`) et
+
+- publie toutes les 5 s, et après chaque changement de noms locaux, les noms
+  well-known advertisables de ses clients (TTL 30 s) ;
+- répond aux questions `WhoHas` des pairs (émises par leur
+  `FindAdvertisedName`, avec wildcards `*`/`?`) pour les noms qu'il annonce ;
+- pose ses propres questions quand un client local appelle
+  `FindAdvertisedName`, et alimente la table des pairs avec les annonces
+  reçues (expiration après 30 s de silence, signaux `LostAdvertisedName`) ;
+- établit automatiquement un lien de relais vers un pair découvert quand un
+  client local joint une session hébergée par un nom que seul ce pair
+  annonce, puis poursuit la jointure à travers le lien.
+
+Les paquets marqués `U` (compatibilité des services de noms plus récents) sont
+acceptés, ainsi que les paquets de version 1 du service de noms (endpoints
+R4/U4/R6/U6 et transport mask), que les daemons de référence modernes émettent
+sur le même port ; les réponses v1 sont normalisées vers leur endpoint TCP
+IPv4. La version 2 mDNS du service de noms n'est pas encore implémentée et
+constitue une limite connue. Un paquet d'une version supérieure est ignoré
+avec une trace DEBUG contenant son dump hexadécimal. Le détail du fil de
+paquets et des écarts est dans
+[`docs/router.md`](../docs/router.md), section « Découverte réseau ».
+
 ## Cache sessionless
 
 Les signaux sessionless (annonces `About.Announce` notamment) sont conservés
@@ -141,18 +264,24 @@ malgré tout. Limitations connues :
 cargo test -p alljoyn-router
 ```
 
-Tests unitaires (`names`, `matches`, `sessions`) et tests d'intégration TCP
-utilisant le client `alljoyn` : routage client à client, noms well-known,
-découverte, match rules, rejeu sessionless et cycle complet des sessions
-(bind, join accepté/refusé, signaux de session, leave, perte de session à la
-déconnexion de l'hôte).
+Tests unitaires (`names`, `matches`, `sessions`, `relay`, `discovery`) et tests
+d'intégration TCP utilisant le client `alljoyn` : routage client à client,
+noms well-known, découverte, match rules, rejeu sessionless, cycle complet
+des sessions (bind, join accepté/refusé, signaux de session, leave, perte de
+session à la déconnexion de l'hôte) et relais bus-à-bus entre deux routeurs
+(découverte, annonce, appel, session et perte de session de bout en bout ;
+synchronisation des match rules avec annonce tardive). Le module `discovery`
+couvre en plus la trame du service de noms (paquets marqués `U`, paquets de
+version 1, versions inconnues, wildcards), la table des pairs et la
+notification des abonnés à travers une vraie connexion TCP.
 
 ## Feuille de route
 
-- Étape 5 : relais bus-à-bus (le `BusHello` est déjà reconnu).
 - Authentification au-delà d'`ANONYMOUS`.
 - Négociation des options de session et signaux
   `SessionMemberAdded`/`SessionMemberRemoved`.
+- Service de noms version 2 (mDNS sur le port 5353) pour l'interopérabilité
+  avec les daemons de référence qui n'émettent qu'en version 2.
 
 ## Licence
 

@@ -9,12 +9,16 @@ use std::collections::HashMap;
 
 /// Reply disposition for a successful session operation.
 pub(crate) const DISPOSITION_OK: u32 = 1;
-/// Reply disposition when the target host, port or session does not exist, or
-/// cannot accept another joiner.
-pub(crate) const DISPOSITION_FAILED: u32 = 2;
+/// Reply disposition when the target host, port or session does not exist.
+pub(crate) const DISPOSITION_NO_SESSION: u32 = 2;
+/// The host router could not be reached (`ER_ALLJOYN_JOINSESSION_REPLY_CONNECT_FAILED`).
+pub(crate) const DISPOSITION_CONNECT_FAILED: u32 = 4;
 /// Reply disposition when the host rejected the join request (or did not
 /// answer `AcceptSession` in time).
 pub(crate) const DISPOSITION_REJECTED: u32 = 5;
+/// Reply disposition for a failed session operation with no more specific
+/// code. Matches `ALLJOYN_JOINSESSION_REPLY_FAILED` of the reference daemon.
+pub(crate) const DISPOSITION_FAILED: u32 = 10;
 
 /// A created session: its host, the bound port it came from, and its joiners.
 #[derive(Debug)]
@@ -104,6 +108,19 @@ impl SessionTable {
         id
     }
 
+    /// Removes a session unconditionally, for example a relayed session whose
+    /// remote side ended. Returns the member unique names, sorted.
+    pub(crate) fn destroy(&mut self, session_id: u32) -> Vec<String> {
+        let Some(session) = self.sessions.remove(&session_id) else {
+            return Vec::new();
+        };
+        let mut members = vec![session.host];
+        members.extend(session.joiners);
+        members.sort();
+        members.dedup();
+        members
+    }
+
     /// Removes a session created for a join that was rejected or timed out
     /// before any joiner joined.
     pub(crate) fn abandon(&mut self, session_id: u32) {
@@ -139,6 +156,20 @@ impl SessionTable {
         members.sort();
         members.dedup();
         members
+    }
+
+    /// The session ids `client` belongs to (host or joiner), sorted.
+    pub(crate) fn member_of(&self, client: &str) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| {
+                session.host == client || session.joiners.iter().any(|j| j == client)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Applies a `LeaveSession` from `client`. Returns the (recipient,

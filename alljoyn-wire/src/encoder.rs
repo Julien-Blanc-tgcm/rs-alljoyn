@@ -252,7 +252,9 @@ pub(crate) fn encode_message(message: &Message) -> Result<Vec<u8>, EncodeError> 
 fn encode_fields(fields: &[HeaderField], endian: Endian) -> Result<Vec<u8>, EncodeError> {
     let mut bytes = Vec::new();
     let mut seen = [false; 20];
-    for field in fields {
+    let mut ordered: Vec<&HeaderField> = fields.iter().collect();
+    ordered.sort_by_key(|field| field.code());
+    for field in ordered {
         let code = field.code();
         if seen[code as usize] {
             return Err(EncodeError::DuplicateField(code));

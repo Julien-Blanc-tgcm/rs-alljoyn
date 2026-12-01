@@ -25,10 +25,19 @@ protocolaire et rester couverts par des tests ciblés.
   `sessionless='t'`) et sessions hébergées (`BindSessionPort`/`JoinSession`
   avec `AcceptSession` côté hôte — délai 5 s —, `LeaveSession`, signaux
   `SessionJoined`/`SessionLostWithReason`, livraison des signaux de session
-  aux membres via le champ `SessionId`). Modules : `lib.rs` (routage),
-  `names.rs` (table de noms), `standard.rs` (services de bus),
-  `matches.rs` (règles), `sessions.rs` (registre de sessions). Guide dédié :
-  `docs/router.md` ; référence du crate : `alljoyn-router/README.md`.
+  aux membres via le champ `SessionId`), relais bus-à-bus (liens vers des
+  nœuds de routage AllJoyn — routeurs de cette implémentation ou
+  `alljoyn-daemon` de référence — via l'interface `org.alljoyn.Daemon` de la
+  référence, avec noms, appels et sessions de part et d'autre du lien) et
+  découverte réseau des nœuds de routage pairs (service de noms IP version 0
+  multicast de la référence ; un `JoinSession` visant un nom uniquement
+  annoncé par un pair établit automatiquement un lien de relais vers lui).
+  Modules : `lib.rs` (routage), `names.rs` (table
+  de noms), `standard.rs` (services de bus), `matches.rs` (règles),
+  `sessions.rs` (registre de sessions), `relay.rs` (relais bus-à-bus),
+  `discovery.rs` (service de noms IP version 0).
+  Guide dédié : `docs/router.md` ; référence du crate :
+  `alljoyn-router/README.md`.
 - `src/bus.rs` : connexion Tokio, appels/réponses, découverte, annonces About,
   sessions, signaux, proxy, gestion des tâches réseau et erreurs distantes.
 - `src/service.rs`, `src/service_value.rs` : enregistrement de services,
@@ -92,6 +101,38 @@ protocolaire et rester couverts par des tests ciblés.
   options rejoignies vides) et n'émettent pas
   `SessionMemberAdded`/`SessionMemberRemoved`. Le champ `SessionId` a le code
   13 dans les en-têtes.
+- Relais bus-à-bus (`alljoyn-router/src/relay.rs`) : suit l'interface
+  `org.alljoyn.Daemon` de l'implémentation de référence (`AllJoynObj.cc`,
+  chemin `/org/alljoyn/Bus`). Chaque lien est une paire de connexions en
+  forme de client (côté sortant = `Router::connect_relay` + `AUTH ANONYMOUS`
+  + `BusHello`, côté entrant = connexion acceptée avec hello `BusToBus`). Le
+  connecteur adopte le nom unique généré par le côté acceptant (premier
+  argument de la réponse `BusHello`), le côté acceptant nomme le lien
+  `:{shortGuid du pair}.1` (`short_guid`/`controller_name` dans `lib.rs`).
+  Les noms traversent le lien **tels quels** (pas de noms virtuels) ; les
+  noms distants sont enregistrés sur leur lien dans `relays` et
+  `resolve_destination` n'accepte qu'un nom unique réellement connecté. Les
+  changements de propriété de noms passent par les signaux
+  `org.alljoyn.Daemon.NameChanged` (`sss`) et l'établissement d'un lien par
+  un instantané `ExchangeNames` + un tirage `ListNames`/`GetNameOwner`
+  (écart : la référence utilise son service de noms UDP). Les match rules
+  locales sont dupliquées sur les liens via les événements `relay::SyncEvent`
+  diffusés sur `RouterInner::sync_events` (critères non traduits ; les
+  événements provoqués par un lien lui-même sont ignorés pour garder un
+  maillage à un saut). Les sessions distantes passent par
+  `AttachSession[WithNames]` (réponse `uu a{sv} as` — code 1/2/5, id alloué
+  par l'hôte —, `SessionJoined` envoyé après la réponse) et sont reflétées
+  localement (`remote_sessions`) avec traduction d'ids de session dans les
+  deux sens ; les départs utilisent le signal broadcast `DetachSession` et
+  les fins de session un `SessionLostWithReason` adressé au rejoignant
+  distant. Les requêtes relayées (`ListNames`, `GetNameOwner`) attendent le
+  pair 5 s et `AttachSession` 10 s via `pending_relay_replies` (clé
+  `(nom du lien, serial)`). Les écarts restants sont documentés dans
+  `docs/router.md`.
+- Dans `alljoyn-router`, un garde `Mutex` porté par le scrutinee d'un
+  `if let` reste maintenu dans tout le bloc : ne jamais écrire
+  `if let Some(x) = table.lock().await...` quand le corps fait un autre
+  `lock().await` — lier d'abord le résultat à une variable locale.
 
 ## Vérifications
 

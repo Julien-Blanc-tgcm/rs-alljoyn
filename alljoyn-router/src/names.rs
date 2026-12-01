@@ -112,31 +112,37 @@ impl NameTable {
         }
     }
 
-    /// Applies a `ReleaseName` from `client`. Returns the reply code, plus the
-    /// advertised transport if a name being advertised was released; the next
-    /// queued requester, if any, is promoted to owner.
-    pub(crate) fn release(&mut self, name: &str, client: &str) -> (u32, Option<u16>) {
+    /// Applies a `ReleaseName` from `client`. Returns the reply code, the
+    /// advertised transport if a name being advertised was released, and the
+    /// next queued requester promoted to owner, if any.
+    pub(crate) fn release(
+        &mut self,
+        name: &str,
+        client: &str,
+    ) -> (u32, Option<u16>, Option<String>) {
         match self.names.get(name) {
             Some(entry) if entry.owner == client => {
                 let lost = entry.advertised_transport;
                 self.names.remove(name);
-                self.promote_waiter(name);
-                (RELEASE_RELEASED, lost)
+                let promoted = self.promote_waiter(name);
+                (RELEASE_RELEASED, lost, promoted)
             }
-            Some(_) => (RELEASE_NOT_OWNER, None),
-            None => (RELEASE_NON_EXISTENT, None),
+            Some(_) => (RELEASE_NOT_OWNER, None, None),
+            None => (RELEASE_NON_EXISTENT, None, None),
         }
     }
 
-    /// Promotes the next queued requester of `name` to owner. The promoted
-    /// client loses its `REPLACE_EXISTING` flag: it must re-request with the
-    /// flag to be stealable again.
-    fn promote_waiter(&mut self, name: &str) {
+    /// Promotes the next queued requester of `name` to owner and returns the
+    /// promoted client, if any. The promoted client loses its
+    /// `REPLACE_EXISTING` flag: it must re-request with the flag to be
+    /// stealable again.
+    fn promote_waiter(&mut self, name: &str) -> Option<String> {
         let request = self
             .queues
             .get_mut(name)
             .and_then(|queue| queue.pop_front());
         if let Some(request) = request {
+            let promoted = request.client.clone();
             self.names.insert(
                 name.to_owned(),
                 NameEntry {
@@ -145,15 +151,30 @@ impl NameTable {
                     advertised_transport: None,
                 },
             );
+            return Some(promoted);
         }
         if self.queues.get(name).is_some_and(VecDeque::is_empty) {
             self.queues.remove(name);
         }
+        None
     }
 
     /// Returns the unique name owning `name`, if any.
     pub(crate) fn owner(&self, name: &str) -> Option<&str> {
         self.names.get(name).map(|entry| entry.owner.as_str())
+    }
+
+    /// The well-known names owned by `client`, sorted; used to build the
+    /// `ExchangeNames` snapshots sent to relay peers.
+    pub(crate) fn aliases_of(&self, owner: &str) -> Vec<String> {
+        let mut aliases: Vec<String> = self
+            .names
+            .iter()
+            .filter(|(_, entry)| entry.owner == owner)
+            .map(|(name, _)| name.clone())
+            .collect();
+        aliases.sort();
+        aliases
     }
 
     /// Whether `name` currently has an owner.
@@ -200,6 +221,12 @@ impl NameTable {
             .and_then(|entry| entry.advertised_transport.take())
     }
 
+    /// Whether at least one client is discovering advertised names; used to
+    /// decide whether discovered peers must be linked for local interest.
+    pub(crate) fn has_finders(&self) -> bool {
+        !self.finders.is_empty()
+    }
+
     /// Registers a `FindAdvertisedName` subscription. Returns `true` when the
     /// same client already subscribed to the same prefix.
     pub(crate) fn find(&mut self, prefix: &str, client: &str) -> bool {
@@ -218,9 +245,10 @@ impl NameTable {
             .is_some_and(|prefixes| prefixes.remove(prefix))
     }
 
-    /// Currently advertised names matching a discovery prefix, sorted, with
+    /// Currently advertised names matching a discovery pattern, sorted, with
     /// their transports. Used to replay existing advertisements when a client
-    /// starts discovering.
+    /// starts discovering. Patterns follow the reference `WildcardMatch`
+    /// semantics (a trailing `*` covers the rest of the name).
     pub(crate) fn advertised_matching_prefix(&self, prefix: &str) -> Vec<(String, u16)> {
         let mut matches: Vec<_> = self
             .names
@@ -228,7 +256,7 @@ impl NameTable {
             .filter_map(|(name, entry)| {
                 entry
                     .advertised_transport
-                    .filter(|_| name.starts_with(prefix))
+                    .filter(|_| crate::discovery::wildcard_match(name, prefix))
                     .map(|transport| (name.clone(), transport))
             })
             .collect();
@@ -236,10 +264,11 @@ impl NameTable {
         matches
     }
 
-    /// Discovery subscriptions matching `name`, sorted by (client, prefix).
+    /// Discovery subscriptions matching `name`, sorted by (client, pattern).
     /// Each returned pair identifies who must receive a
     /// `FoundAdvertisedName` / `LostAdvertisedName` signal and with which
-    /// prefix as third argument.
+    /// pattern as third argument. Patterns follow the reference
+    /// `WildcardMatch` semantics.
     pub(crate) fn matching_finders(&self, name: &str) -> Vec<(String, String)> {
         let mut finders: Vec<(String, String)> = self
             .finders
@@ -247,12 +276,64 @@ impl NameTable {
             .flat_map(|(client, prefixes)| {
                 prefixes
                     .iter()
-                    .filter(|prefix| name.starts_with(prefix.as_str()))
+                    .filter(|prefix| crate::discovery::wildcard_match(name, prefix))
                     .map(|prefix| (client.clone(), prefix.clone()))
             })
             .collect();
         finders.sort();
         finders
+    }
+
+    /// Every advertised name with its owner and transport, in table order;
+    /// used by the name service to build the announcements sent to the
+    /// peers.
+    pub(crate) fn advertised_entries(&self) -> Vec<(String, String, u16)> {
+        self.names
+            .iter()
+            .filter_map(|(name, entry)| {
+                Some((
+                    name.clone(),
+                    entry.owner.clone(),
+                    entry.advertised_transport?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Records a name imported from another routing node. `owner` is a relay
+    /// virtual client name; `transport` is reported in discovery signals.
+    /// Returns `true` when the entry was inserted or changed.
+    pub(crate) fn import(&mut self, name: &str, owner: &str, transport: u16) -> bool {
+        if let Some(entry) = self.names.get(name) {
+            if entry.owner == owner && entry.advertised_transport == Some(transport) {
+                return false;
+            }
+        }
+        self.names.insert(
+            name.to_owned(),
+            NameEntry {
+                owner: owner.to_owned(),
+                flags: 0,
+                advertised_transport: Some(transport),
+            },
+        );
+        true
+    }
+
+    /// Removes a name owned by `owner`; returns the advertised transport if
+    /// the removed entry was being advertised.
+    pub(crate) fn remove_owned(&mut self, name: &str, owner: &str) -> Option<u16> {
+        if self
+            .names
+            .get(name)
+            .is_some_and(|entry| entry.owner == owner)
+        {
+            self.names
+                .remove(name)
+                .and_then(|entry| entry.advertised_transport)
+        } else {
+            None
+        }
     }
 
     /// Cleans up every registration of a disconnecting client: owned names,
@@ -335,20 +416,20 @@ mod tests {
 
         assert_eq!(
             table.release("org.example.Test", ":b.1"),
-            (RELEASE_NOT_OWNER, None)
+            (RELEASE_NOT_OWNER, None, None)
         );
         assert_eq!(
             table.release("org.example.Test", ":a.1"),
-            (RELEASE_RELEASED, None)
+            (RELEASE_RELEASED, None, Some(":b.1".to_owned()))
         );
         assert_eq!(table.owner("org.example.Test"), Some(":b.1"));
         assert_eq!(
             table.release("org.example.Test", ":b.1"),
-            (RELEASE_RELEASED, None)
+            (RELEASE_RELEASED, None, None)
         );
         assert_eq!(
             table.release("org.example.Test", ":b.1"),
-            (RELEASE_NON_EXISTENT, None)
+            (RELEASE_NON_EXISTENT, None, None)
         );
     }
 
@@ -386,21 +467,21 @@ mod tests {
             AdvertiseOutcome::NotOwner
         );
 
-        table.find("org.example", ":b.1");
+        table.find("org.example*", ":b.1");
         assert_eq!(
-            table.advertised_matching_prefix("org.example"),
+            table.advertised_matching_prefix("org.example*"),
             vec![("org.example.Service".to_owned(), 0x0100)]
         );
         assert_eq!(
             table.matching_finders("org.example.Service"),
-            vec![(":b.1".to_owned(), "org.example".to_owned())]
+            vec![(":b.1".to_owned(), "org.example*".to_owned())]
         );
 
         assert_eq!(
             table.request("org.example.Service", REPLACE_EXISTING, ":b.1"),
             (REQUEST_PRIMARY_OWNER, Some(0x0100))
         );
-        assert!(table.advertised_matching_prefix("org.example").is_empty());
+        assert!(table.advertised_matching_prefix("org.example*").is_empty());
 
         assert_eq!(table.cancel_advertise("org.example.Service", ":b.1"), None);
     }
@@ -411,7 +492,7 @@ mod tests {
         table.request("org.example.Service", 0, ":a.1");
         table.advertise("org.example.Service", 0x0004, ":a.1");
         table.request("org.example.Other", 0, ":b.1");
-        table.find("org.example", ":a.1");
+        table.find("org.example*", ":a.1");
 
         let lost = table.remove_client(":a.1");
         assert_eq!(lost, vec![("org.example.Service".to_owned(), 0x0004)]);

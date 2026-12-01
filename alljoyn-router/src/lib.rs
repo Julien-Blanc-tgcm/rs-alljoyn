@@ -5,18 +5,23 @@
 //! and well-known name, the standard `org.freedesktop.DBus` and
 //! `org.alljoyn.Bus` name and discovery methods, sessionless/
 //! global-broadcast signal flooding, match-rule based signal delivery, a
-//! replayable sessionless signal cache, and hosted sessions (bind, join with
-//! host acceptance, leave, session-scoped signal delivery). Bus-to-bus
-//! relaying is planned next.
+//! replayable sessionless signal cache, hosted sessions (bind, join with
+//! host acceptance, leave, session-scoped signal delivery), bus-to-bus
+//! relaying over TCP (see [`relay`]), and discovery of routing nodes on the
+//! local network with the version 0 IP name service of the reference
+//! implementation (see [`discovery`]), and with its mDNS-based version 2
+//! (see [`mdns`]), selectable per version with
+//! [`DiscoveryProtocols`].
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt, io,
     net::SocketAddr,
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc,
     },
+    time::Instant,
 };
 
 use tokio::{
@@ -31,14 +36,22 @@ use alljoyn_wire::{
     read_message, DecodeError, EncodeError, Endian, HeaderField, Message, MessageType, Value,
 };
 
+mod discovery;
 mod matches;
+mod mdns;
 mod names;
+mod relay;
 mod sessions;
 mod standard;
+pub mod trace;
+
+pub use discovery::DiscoveryProtocols;
+pub use trace::TraceLevel;
 
 const DBUS_SERVICE: &str = "org.freedesktop.DBus";
 const DBUS_PEER_SERVICE: &str = "org.freedesktop.DBus.Peer";
 const ALLJOYN_BUS_SERVICE: &str = "org.alljoyn.Bus";
+const ALLJOYN_DAEMON_SERVICE: &str = "org.alljoyn.Daemon";
 
 const SIGNAL_FLAG_SESSIONLESS: u8 = 0x10;
 const SIGNAL_FLAG_GLOBAL_BROADCAST: u8 = 0x20;
@@ -133,6 +146,15 @@ struct RouterInner {
     sessionless_cache: Mutex<VecDeque<Message>>,
     sessions: Mutex<sessions::SessionTable>,
     pending_accepts: Mutex<HashMap<(String, u32), oneshot::Sender<bool>>>,
+    relays: Mutex<relay::RelayTable>,
+    remote_sessions: Mutex<relay::RemoteSessions>,
+    pending_relay_replies: Mutex<HashMap<(String, u32), oneshot::Sender<Message>>>,
+    sync_events: broadcast::Sender<relay::SyncEvent>,
+    discovered: Mutex<discovery::DiscoveredPeers>,
+    discovery_commands: Mutex<Option<mpsc::Sender<discovery::Command>>>,
+    /// Last dial attempt per peer controller name; used to rate-limit the
+    /// interest-driven relay link establishment.
+    link_attempts: Mutex<HashMap<String, Instant>>,
     events: broadcast::Sender<RouterEvent>,
 }
 
@@ -156,15 +178,16 @@ impl Router {
     where
         A: ToSocketAddrs,
     {
+        trace::init_from_env();
         let listener = TcpListener::bind(address).await?;
         let guid = uuid::Uuid::new_v4().simple().to_string();
         let (events, _) = broadcast::channel(128);
         Ok(Self {
             listener,
             inner: Arc::new(RouterInner {
-                unique_prefix: format!(":{:.8}.", guid),
+                unique_prefix: format!(":{}.", short_guid(&guid)),
                 guid,
-                next_unique_id: AtomicU32::new(0),
+                next_unique_id: AtomicU32::new(1),
                 next_forward_serial: AtomicU32::new(0),
                 clients: Mutex::new(HashMap::new()),
                 routes: Mutex::new(HashMap::new()),
@@ -173,6 +196,13 @@ impl Router {
                 sessionless_cache: Mutex::new(VecDeque::new()),
                 sessions: Mutex::new(sessions::SessionTable::new()),
                 pending_accepts: Mutex::new(HashMap::new()),
+                relays: Mutex::new(relay::RelayTable::new()),
+                remote_sessions: Mutex::new(relay::RemoteSessions::new()),
+                pending_relay_replies: Mutex::new(HashMap::new()),
+                sync_events: broadcast::channel(128).0,
+                discovered: Mutex::new(discovery::DiscoveredPeers::new()),
+                discovery_commands: Mutex::new(None),
+                link_attempts: Mutex::new(HashMap::new()),
                 events,
             }),
         })
@@ -193,15 +223,80 @@ impl Router {
         self.inner.events.subscribe()
     }
 
+    /// Sets the verbosity of the console trace output. The level can also be
+    /// set with the `ALLJOYN_ROUTER_TRACE` (or `ALLJOYN_TRACE`) environment
+    /// variable, which [`Router::bind`] applies.
+    pub fn set_trace_level(&self, level: TraceLevel) {
+        trace::set(level);
+    }
+
+    /// The shared router state; used by the test helpers.
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> Arc<RouterInner> {
+        Arc::clone(&self.inner)
+    }
+
+    /// Connects this router to a peer routing node as the outbound side of a
+    /// bus-to-bus relay link, and returns the link endpoint name: the peer's
+    /// controller name `:{peerShortGuid}.1` derived from the GUID the peer
+    /// announced during the hello exchange.
+    ///
+    /// The peer may be another [`Router`] of this implementation or a real
+    /// `alljoyn-daemon` listening on the given address (ANONYMOUS
+    /// authentication). The link stays up until the peer connection closes;
+    /// it imports the peer's names, synchronizes match rules and mirrors
+    /// remote sessions. Call this before [`Router::run`].
+    pub async fn connect_relay<A>(&self, address: A) -> Result<String, RouterError>
+    where
+        A: ToSocketAddrs,
+    {
+        relay::connect(&self.inner, address).await
+    }
+
+    /// Enables discovery of routing nodes on the local network with the
+    /// version 0 IP name service of the reference implementation: the
+    /// router joins the AllJoyn multicast group, periodically announces the
+    /// well-known names its clients advertise, answers and emits `WhoHas`
+    /// questions, and remembers discovered peers. A local client joining a
+    /// session hosted by a name that only exists on a discovered peer then
+    /// automatically establishes a relay link to that peer, exactly like the
+    /// reference daemon dials addresses reported by its name service.
+    ///
+    /// The port announced to the peers is the TCP listener port of this
+    /// router; bind the listener on a routable interface for peers to be
+    /// able to dial back. Discovery is a no-op until this method is called.
+    /// Enables the discovery of routing nodes on the local network with
+    /// every supported name service protocol.
+    pub async fn enable_discovery(&self) -> Result<(), RouterError> {
+        self.enable_discovery_with(DiscoveryProtocols::default())
+            .await
+    }
+
+    /// Enables the discovery of routing nodes on the local network with the
+    /// requested name service protocols only, to restrict the router to the
+    /// legacy protocol (`v0`), to the mDNS-based one (`v2`), or to enable
+    /// both.
+    pub async fn enable_discovery_with(
+        &self,
+        protocols: DiscoveryProtocols,
+    ) -> Result<(), RouterError> {
+        let port = self.local_addr()?.port();
+        discovery::enable(&self.inner, port, protocols)
+            .await
+            .map_err(RouterError::Io)
+    }
+
     /// Accepts clients forever. Each connection is handled in its own task;
     /// a per-connection error only ends that task and emits a
     /// [`RouterEvent::ConnectionError`].
     pub async fn run(self) -> Result<(), RouterError> {
         loop {
-            let (stream, _) = self.listener.accept().await?;
+            let (stream, peer) = self.listener.accept().await?;
+            trace::debug!("accepted connection from {peer}");
             let inner = Arc::clone(&self.inner);
             tokio::spawn(async move {
                 if let Err(error) = serve_client(stream, inner.clone()).await {
+                    trace::error!("connection from {peer} failed: {error}");
                     let _ = inner.events.send(RouterEvent::ConnectionError {
                         reason: error.to_string(),
                     });
@@ -212,7 +307,9 @@ impl Router {
 }
 
 impl RouterInner {
-    /// Allocates the next unique bus name `:{guid-prefix}.{counter}`.
+    /// Allocates the next unique bus name `:{guid-prefix}.{counter}`. The
+    /// router's own controller endpoint is `.{1}` (see [`controller_name`]);
+    /// client and link endpoints start at `.{2}`.
     fn unique_name(&self) -> String {
         let id = self
             .next_unique_id
@@ -234,6 +331,34 @@ impl RouterInner {
             }
         }
     }
+
+    /// The controller endpoint name of this routing node, used as the sender
+    /// of router-originated messages on relay links.
+    fn router_name(&self) -> String {
+        format!("{}1", self.unique_prefix)
+    }
+}
+
+/// Derives the 8-character short form of a 32-hex-character GUID, exactly
+/// like the reference `GUID.cc`: the first 8 raw bytes, each masked with
+/// `0x3F` and mapped to `0-9`, `A-Z`, `a-z`, `-` or `_`.
+pub(crate) fn short_guid(guid: &str) -> String {
+    (0..8)
+        .filter_map(|index| u8::from_str_radix(&guid[index * 2..index * 2 + 2], 16).ok())
+        .map(|byte| match byte & 0x3f {
+            value @ 0..=9 => (b'0' + value) as char,
+            value @ 10..=35 => (b'A' + value - 10) as char,
+            value @ 36..=61 => (b'a' + value - 36) as char,
+            62 => '-',
+            _ => '_',
+        })
+        .collect()
+}
+
+/// The controller endpoint name of the routing node owning `guid`:
+/// `:{shortGuid}.1`, as built by the reference `AddBusToBusEndpoint`.
+pub(crate) fn controller_name(guid: &str) -> String {
+    format!(":{}.1", short_guid(guid))
 }
 
 async fn serve_client<S>(mut stream: S, inner: Arc<RouterInner>) -> Result<(), RouterError>
@@ -243,60 +368,171 @@ where
     let authenticated_guid = authenticate_client(&mut stream, &inner.guid).await?;
     let hello = read_message(&mut stream).await?;
     let hello_type = parse_hello(&hello)?;
-    if let HelloType::BusToBus {
-        client_guid,
-        protocol_version,
-    } = &hello_type
-    {
-        if client_guid != &authenticated_guid {
-            return Err(RouterError::InvalidHello(
-                "BusHello GUID does not match the authenticated GUID",
-            ));
+    // Relay link endpoints keep real, GUID-derived bus names; plain clients
+    // get a unique name allocated by this router.
+    let (endpoint_name, assigned_name) = match &hello_type {
+        HelloType::Dbus => {
+            let assigned = inner.unique_name();
+            (assigned.clone(), assigned)
         }
-        if *protocol_version != ALLJOYN_PROTOCOL_VERSION {
-            return Err(RouterError::InvalidHello(
-                "unsupported AllJoyn protocol version",
-            ));
+        HelloType::BusToBus {
+            client_guid,
+            protocol_version,
+        } => {
+            if client_guid != &authenticated_guid {
+                return Err(RouterError::InvalidHello(
+                    "BusHello GUID does not match the authenticated GUID",
+                ));
+            }
+            if client_guid == &inner.guid {
+                return Err(RouterError::InvalidHello(
+                    "router cannot accept a relay link from itself",
+                ));
+            }
+            if *protocol_version < ALLJOYN_PROTOCOL_VERSION {
+                return Err(RouterError::InvalidHello(
+                    "unsupported AllJoyn protocol version",
+                ));
+            }
+            (crate::controller_name(client_guid), inner.unique_name())
         }
-    }
-
-    let unique_name = inner.unique_name();
+    };
+    let is_relay_link = matches!(hello_type, HelloType::BusToBus { .. });
     let outbound = {
         let mut clients = inner.clients.lock().await;
         if clients.len() >= MAX_CLIENTS {
             return Err(RouterError::InvalidHandshake("router is at capacity"));
         }
+        if clients.contains_key(&endpoint_name) {
+            return Err(RouterError::InvalidHandshake(
+                "relay link already established with this peer",
+            ));
+        }
         let (sender, receiver) = mpsc::channel(CLIENT_OUTBOUND_CAPACITY);
-        clients.insert(unique_name.clone(), sender);
+        clients.insert(endpoint_name.clone(), sender);
         receiver
     };
 
-    let reply = hello_reply(&hello, &unique_name, &inner.guid, &hello_type);
+    let reply = hello_reply(&hello, &assigned_name, &inner.guid, &hello_type);
     if let Err(error) = stream.write_all(&reply.encode()?).await {
-        inner.clients.lock().await.remove(&unique_name);
+        inner.clients.lock().await.remove(&endpoint_name);
         return Err(RouterError::Io(error));
     }
     let _ = inner.events.send(RouterEvent::ClientConnected {
-        unique_name: unique_name.clone(),
+        unique_name: endpoint_name.clone(),
     });
+    if is_relay_link {
+        trace::info!("relay link established with {endpoint_name} (local name {assigned_name})");
+    } else {
+        trace::info!("client connected as {assigned_name}");
+        let _ = inner.sync_events.send(relay::SyncEvent::NameChanged {
+            name: assigned_name.clone(),
+            old_owner: String::new(),
+            new_owner: assigned_name.clone(),
+        });
+    }
 
     let (reader, writer) = tokio::io::split(stream);
-    let writer_task = tokio::spawn(client_writer(writer, outbound));
-    let result = client_reader(reader, &inner, &unique_name, writer_task).await;
-    inner.clients.lock().await.remove(&unique_name);
+    let result = if is_relay_link {
+        trace::debug!("serving relay link {endpoint_name}");
+        let HelloType::BusToBus { client_guid, .. } = &hello_type else {
+            return Err(RouterError::InvalidHandshake(
+                "relay link hello type mismatch",
+            ));
+        };
+        let prefix = format!(":{}.", crate::short_guid(client_guid));
+        let (close_tx, close_rx) = oneshot::channel();
+        {
+            let outbound_sender = inner.clients.lock().await.get(&endpoint_name).cloned();
+            let Some(outbound_sender) = outbound_sender else {
+                return Err(RouterError::InvalidHandshake(
+                    "relay link has no registered endpoint",
+                ));
+            };
+            inner.relays.lock().await.add_link(
+                endpoint_name.clone(),
+                outbound_sender,
+                close_tx,
+                prefix,
+                assigned_name.clone(),
+            );
+        }
+        let writer_task = tokio::spawn(relay::link_writer(
+            writer,
+            outbound,
+            Arc::clone(&inner),
+            endpoint_name.clone(),
+        ));
+        relay::start_link_services(&inner, &endpoint_name, close_rx).await;
+        relay::run_reader(reader, &inner, &endpoint_name, writer_task).await
+    } else {
+        let writer_task = tokio::spawn(client_writer(writer, outbound));
+        client_reader(reader, &inner, &assigned_name, writer_task).await
+    };
+    match &result {
+        Ok(()) => trace::info!("{endpoint_name} disconnected"),
+        Err(error) => trace::error!("{endpoint_name} connection failed: {error}"),
+    }
+    relay::teardown_link(&inner, &endpoint_name).await;
+    inner.clients.lock().await.remove(&endpoint_name);
     inner
         .routes
         .lock()
         .await
-        .retain(|(callee, _), (caller, _)| callee != &unique_name && caller != &unique_name);
-    inner.rules.lock().await.remove(&unique_name);
+        .retain(|(callee, _), (caller, _)| {
+            callee != &endpoint_name
+                && callee != &assigned_name
+                && caller != &endpoint_name
+                && caller != &assigned_name
+        });
+    inner.rules.lock().await.remove(&assigned_name);
     inner
         .pending_accepts
         .lock()
         .await
-        .retain(|(host, _), _| host != &unique_name);
-    let lost_sessions = inner.sessions.lock().await.remove_client(&unique_name);
+        .retain(|(host, _), _| host != &assigned_name);
+    let mut detached: HashSet<u32> = HashSet::new();
+    if !is_relay_link {
+        for session_id in inner.sessions.lock().await.member_of(&assigned_name) {
+            let mirrored = inner
+                .remote_sessions
+                .lock()
+                .await
+                .remote_of_local(session_id);
+            let Some((link_id, remote_id)) = mirrored else {
+                continue;
+            };
+            inner.remote_sessions.lock().await.remove_local(session_id);
+            relay::send_detach_session(&inner, &link_id, remote_id, &assigned_name).await;
+            detached.insert(session_id);
+        }
+    }
+    let lost_sessions = inner.sessions.lock().await.remove_client(&assigned_name);
     for (member, session_id) in lost_sessions {
+        if member == assigned_name || detached.contains(&session_id) {
+            continue;
+        }
+        if inner.is_relay_name(&member).await {
+            let mirrored = inner
+                .remote_sessions
+                .lock()
+                .await
+                .remote_of_local(session_id);
+            if mirrored.is_none() {
+                let owner_link = inner.relays.lock().await.manages(&member);
+                if let Some(link_id) = owner_link {
+                    relay::send_session_lost_to_link(
+                        &inner,
+                        &link_id,
+                        session_id,
+                        &member,
+                        standard::SESSION_LOST_REASON_SESSION_END,
+                    )
+                    .await;
+                }
+            }
+            continue;
+        }
         let signal = standard::session_lost_signal(
             inner.forward_serial(),
             session_id,
@@ -304,24 +540,38 @@ where
         );
         standard::send_to_client(&inner, &member, signal).await;
     }
-    let lost_advertisements = inner.names.lock().await.remove_client(&unique_name);
-    for (name, transport) in lost_advertisements {
-        let finders = inner.names.lock().await.matching_finders(&name);
+    let lost_advertisements = inner.names.lock().await.remove_client(&assigned_name);
+    for (name, transport) in &lost_advertisements {
+        let finders = inner.names.lock().await.matching_finders(name);
         for (finder, prefix) in finders {
             let signal = standard::discovery_signal(
                 inner.forward_serial(),
                 "LostAdvertisedName",
-                &name,
-                transport,
+                name,
+                *transport,
                 &prefix,
                 &finder,
             );
             standard::send_to_client(&inner, &finder, signal).await;
         }
     }
-    let _ = inner
-        .events
-        .send(RouterEvent::ClientDisconnected { unique_name });
+    if !is_relay_link {
+        let _ = inner.sync_events.send(relay::SyncEvent::NameChanged {
+            name: assigned_name.clone(),
+            old_owner: assigned_name.clone(),
+            new_owner: String::new(),
+        });
+        for (name, _transport) in &lost_advertisements {
+            let _ = inner.sync_events.send(relay::SyncEvent::NameChanged {
+                name: name.clone(),
+                old_owner: assigned_name.clone(),
+                new_owner: String::new(),
+            });
+        }
+    }
+    let _ = inner.events.send(RouterEvent::ClientDisconnected {
+        unique_name: endpoint_name,
+    });
     result
 }
 
@@ -416,18 +666,18 @@ fn parse_hello(message: &Message) -> Result<HelloType, RouterError> {
 
 fn hello_reply(
     request: &Message,
-    unique_name: &str,
+    assigned_name: &str,
     router_guid: &str,
     hello_type: &HelloType,
 ) -> Message {
-    let mut body = Vec::with_capacity(unique_name.len() + router_guid.len() + 16);
+    let mut body = Vec::with_capacity(assigned_name.len() + router_guid.len() + 16);
     let signature = match hello_type {
         HelloType::Dbus => {
-            encode_string_unpadded(&mut body, unique_name);
+            encode_string_unpadded(&mut body, assigned_name);
             "s"
         }
         HelloType::BusToBus { .. } => {
-            encode_string(&mut body, unique_name);
+            encode_string(&mut body, assigned_name);
             encode_string(&mut body, router_guid);
             body.extend_from_slice(&ALLJOYN_PROTOCOL_VERSION.to_le_bytes());
             "ssu"
@@ -441,7 +691,7 @@ fn hello_reply(
         serial: 1,
         fields: vec![
             HeaderField::ReplySerial(request.serial),
-            HeaderField::Destination(unique_name.to_owned()),
+            HeaderField::Destination(assigned_name.to_owned()),
             HeaderField::Signature(signature.to_owned()),
         ],
         body,
@@ -521,11 +771,16 @@ async fn route_message(
             }
             let Some(owner) = resolve_destination(inner, &destination).await else {
                 if message.flags & 0x01 == 0 {
+                    trace::warn!(
+                        "no route for call to {destination}: {}",
+                        trace::describe(&message)
+                    );
                     standard::send_unknown_destination_error(inner, source, &message, &destination)
                         .await;
                 }
                 return Ok(());
             };
+            trace::debug!("routing {}", trace::describe(&message));
             let serial = message.serial;
             let no_reply = message.flags & 0x01 != 0;
             let outbound = {
@@ -584,6 +839,7 @@ async fn route_message(
                 .await
                 .remove(&(source.to_owned(), reply_serial))
             else {
+                trace::debug!("dropped unmatched reply from {source}");
                 return Ok(());
             };
             let outbound = {
@@ -611,8 +867,13 @@ async fn route_message(
             });
             if let Some(destination) = destination {
                 let Some(target) = resolve_destination(inner, &destination).await else {
+                    trace::warn!(
+                        "no route for signal to {destination}: {}",
+                        trace::describe(&message)
+                    );
                     return Ok(());
                 };
+                trace::debug!("routing {}", trace::describe(&message));
                 let outbound = {
                     let clients = inner.clients.lock().await;
                     clients.get(&target).cloned()
@@ -643,11 +904,22 @@ async fn route_message(
                 let recipients = if let Some(session_id) = session_id {
                     let members = inner.sessions.lock().await.members(session_id);
                     let clients = inner.clients.lock().await;
-                    members
-                        .into_iter()
-                        .filter(|name| name != source)
-                        .filter_map(|name| clients.get(&name).cloned())
-                        .collect::<Vec<_>>()
+                    let mut recipients: Vec<mpsc::Sender<Message>> = Vec::new();
+                    for name in members {
+                        if name == source {
+                            continue;
+                        }
+                        if let Some(sender) = clients.get(&name) {
+                            if recipients
+                                .iter()
+                                .any(|existing| existing.same_channel(sender))
+                            {
+                                continue;
+                            }
+                            recipients.push(sender.clone());
+                        }
+                    }
+                    recipients
                 } else if global_broadcast {
                     inner
                         .clients
@@ -675,6 +947,11 @@ async fn route_message(
                         .map(|(_, sender)| sender.clone())
                         .collect::<Vec<_>>()
                 };
+                trace::trace!(
+                    "delivering broadcast to {} client(s): {}",
+                    recipients.len(),
+                    trace::describe(&message)
+                );
                 for recipient in recipients {
                     let _ = recipient.send(message.clone()).await;
                 }
@@ -686,7 +963,12 @@ async fn route_message(
 
 async fn resolve_destination(inner: &Arc<RouterInner>, destination: &str) -> Option<String> {
     if destination.starts_with(':') {
-        return Some(destination.to_owned());
+        let clients = inner.clients.lock().await;
+        return if clients.contains_key(destination) {
+            Some(destination.to_owned())
+        } else {
+            None
+        };
     }
     inner
         .names
@@ -718,13 +1000,22 @@ mod tests {
         BusAttachment, BusError, DiscoveryEvent, FindAdvertisedNameReply, ReleaseNameReply,
         RequestNameReply, SessionOptions, SessionPortEvent, REQUEST_NAME_DO_NOT_QUEUE,
     };
-    use alljoyn_wire::Value;
+    use alljoyn_wire::{SignatureType, Value};
 
     async fn start_router() -> (SocketAddr, tokio::task::JoinHandle<Result<(), RouterError>>) {
         let router = Router::bind("127.0.0.1:0").await.unwrap();
         let address = router.local_addr().unwrap();
         let task = tokio::spawn(router.run());
         (address, task)
+    }
+
+    #[test]
+    fn derives_short_guid_and_controller_name() {
+        assert_eq!(short_guid("00112233445566778899aabbccddeeff"), "0HYp4Lct");
+        assert_eq!(
+            controller_name("00112233445566778899aabbccddeeff"),
+            ":0HYp4Lct.1"
+        );
     }
 
     async fn connect(address: SocketAddr) -> BusAttachment {
@@ -1051,7 +1342,6 @@ mod tests {
             .request_name("org.example.Service", 0)
             .await
             .unwrap();
-
         let (reply, mut discovery) = finder.find_advertised_name("org.example").await.unwrap();
         assert_eq!(reply, FindAdvertisedNameReply::Success);
 
@@ -1333,6 +1623,7 @@ mod tests {
         assert_eq!(join_request.joiner, joiner.unique_name().unwrap());
         receiver.respond_to_join(&join_request, true).await.unwrap();
 
+        eprintln!("DBG joined");
         let session_id = joiner_task.await.unwrap().unwrap();
         assert_ne!(session_id, 0);
         assert!(matches!(
@@ -1360,7 +1651,7 @@ mod tests {
             .expect("host should receive the session signal")
             .unwrap();
         assert_eq!(
-            received.field(13),
+            received.field(19),
             Some(&HeaderField::SessionId(session_id))
         );
         assert_eq!(
@@ -1536,5 +1827,387 @@ mod tests {
         joiner.disconnect().await;
         router_task.abort();
         let _ = router_task.await;
+    }
+
+    const ANNOUNCE_SIGNATURE: &str = "qqa(oas)a{sv}";
+
+    fn announce_arguments() -> Vec<Value> {
+        vec![
+            Value::UInt16(1),
+            Value::UInt16(42),
+            Value::Array {
+                element_type: SignatureType::Struct(vec![
+                    SignatureType::ObjectPath,
+                    SignatureType::Array(Box::new(SignatureType::String)),
+                ]),
+                values: vec![Value::Struct(vec![
+                    Value::ObjectPath("/demo".to_owned()),
+                    Value::Array {
+                        element_type: SignatureType::String,
+                        values: vec![Value::String("org.example.Demo.Intf".to_owned())],
+                    },
+                ])],
+            },
+            Value::Array {
+                element_type: SignatureType::DictEntry(
+                    Box::new(SignatureType::String),
+                    Box::new(SignatureType::Variant),
+                ),
+                values: Vec::new(),
+            },
+        ]
+    }
+
+    /// Receives the next message whose member matches `member`, skipping any
+    /// other broadcast traffic (announcements, events) shared on the same
+    /// incoming channel.
+    async fn receive_member(bus: &BusAttachment, member: &str) -> Message {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), bus.receive())
+                .await
+                .expect("message should arrive within 5 s")
+                .unwrap();
+            if matches!(message.field(3), Some(HeaderField::Member(name)) if name == member) {
+                return message;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_links_two_routers_end_to_end() {
+        let router_a = Router::bind("127.0.0.1:0").await.unwrap();
+        let address_a = router_a.local_addr().unwrap();
+        let router_b = Router::bind("127.0.0.1:0").await.unwrap();
+        let address_b = router_b.local_addr().unwrap();
+        let task_a = tokio::spawn(router_a.run());
+        let link_name = router_b.connect_relay(address_a).await.unwrap();
+        assert!(link_name.starts_with(':'));
+        let task_b = tokio::spawn(router_b.run());
+
+        let service = Arc::new(connect(address_b).await);
+        service
+            .request_name("org.example.Relayed", 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            call_bus_service(
+                &service,
+                "AdvertiseName",
+                "sq",
+                &[
+                    Value::String("org.example.Relayed".to_owned()),
+                    Value::UInt16(u16::MAX),
+                ],
+            )
+            .await
+            .unwrap(),
+            vec![Value::UInt32(1)]
+        );
+        let (port, mut host_receiver) = service
+            .bind_session_port(42, SessionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(port, 42);
+
+        let client = Arc::new(connect(address_a).await);
+        let (reply, mut discovery) = client.find_advertised_name("org.example").await.unwrap();
+        assert_eq!(reply, FindAdvertisedNameReply::Success);
+        assert_eq!(
+            discovery.recv().await.unwrap(),
+            DiscoveryEvent::FoundAdvertisedName {
+                name: "org.example.Relayed".to_owned(),
+                transport: u16::MAX,
+                name_prefix: "org.example".to_owned(),
+            }
+        );
+
+        let mut announcements = client.subscribe_about_announcements();
+        client.who_implements().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        service
+            .emit_sessionless_signal(
+                "/About",
+                "org.alljoyn.About",
+                "Announce",
+                ANNOUNCE_SIGNATURE,
+                &announce_arguments(),
+            )
+            .await
+            .unwrap();
+        eprintln!("DBG before-announce");
+        let announcement = tokio::time::timeout(Duration::from_secs(5), announcements.recv())
+            .await
+            .expect("announcement should cross the relay link")
+            .unwrap();
+        assert_eq!(announcement.session_port, 42);
+        assert_eq!(announcement.objects.len(), 1);
+        assert_eq!(announcement.objects[0].path, "/demo");
+        assert_eq!(
+            announcement.objects[0].interfaces,
+            vec!["org.example.Demo.Intf".to_owned()]
+        );
+        eprintln!("DBG announce-ok");
+        let owner = call_dbus_service(
+            &client,
+            "GetNameOwner",
+            "s",
+            &[Value::String("org.example.Relayed".to_owned())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(owner, vec![Value::String(announcement.sender.clone())]);
+
+        let joiner_task = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.join_session("org.example.Relayed", 42).await })
+        };
+        let request = host_receiver.recv().await.unwrap();
+        let SessionPortEvent::JoinRequested(join_request) = request else {
+            panic!("expected a join request");
+        };
+        assert_eq!(join_request.session_port, 42);
+        host_receiver
+            .respond_to_join(&join_request, true)
+            .await
+            .unwrap();
+        let session_id = joiner_task.await.unwrap().unwrap();
+        assert_ne!(session_id, 0);
+        let remote_id = match host_receiver.recv().await.unwrap() {
+            SessionPortEvent::Joined {
+                session_port: 42,
+                session_id,
+                ..
+            } => session_id,
+            other => panic!("expected a joined event, got {other:?}"),
+        };
+
+        let service_task = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                let request = service.receive().await.unwrap();
+                assert_eq!(
+                    request.field(2),
+                    Some(&HeaderField::Interface("org.example.Demo.Intf".to_owned()))
+                );
+                assert_eq!(
+                    request.field(3),
+                    Some(&HeaderField::Member("Echo".to_owned()))
+                );
+                assert_eq!(
+                    request.decode_body().unwrap(),
+                    vec![Value::String("ping".to_owned())]
+                );
+                let reply = Message {
+                    endian: Endian::Little,
+                    message_type: MessageType::MethodReturn,
+                    flags: 0,
+                    version: 1,
+                    serial: 0,
+                    fields: vec![
+                        HeaderField::ReplySerial(request.serial),
+                        HeaderField::Signature("s".to_owned()),
+                    ],
+                    body: alljoyn_wire::encode_body(
+                        Endian::Little,
+                        "s",
+                        &[Value::String("pong".to_owned())],
+                    )
+                    .unwrap(),
+                };
+                service.send(reply).await.unwrap();
+            })
+        };
+        eprintln!("DBG before-call");
+        let reply = client
+            .proxy_object("org.example.Relayed", "/demo")
+            .call_method(
+                "org.example.Demo.Intf",
+                "Echo",
+                "s",
+                &[Value::String("ping".to_owned())],
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply, vec![Value::String("pong".to_owned())]);
+        service_task.await.unwrap();
+
+        let ping = call_bus_service(
+            &client,
+            "Ping",
+            "su",
+            &[
+                Value::String("org.example.Relayed".to_owned()),
+                Value::UInt32(1000),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(ping, vec![Value::UInt32(1)]);
+
+        client
+            .emit_signal(
+                "/demo",
+                "org.example.Demo.Intf",
+                "Chirp",
+                "s",
+                &[Value::String("from-client".to_owned())],
+                Some(session_id),
+            )
+            .await
+            .unwrap();
+        eprintln!("DBG call-ok");
+        let received = receive_member(&service, "Chirp").await;
+        assert_eq!(
+            received.field(19),
+            Some(&HeaderField::SessionId(remote_id)),
+            "the session id must be translated to the hosted session id"
+        );
+        assert_eq!(
+            received.decode_body().unwrap(),
+            vec![Value::String("from-client".to_owned())]
+        );
+
+        service
+            .emit_signal(
+                "/demo",
+                "org.example.Demo.Intf",
+                "Chirp",
+                "s",
+                &[Value::String("from-service".to_owned())],
+                Some(remote_id),
+            )
+            .await
+            .unwrap();
+        eprintln!("DBG chirp-service-ok");
+        let received = receive_member(&client, "Chirp").await;
+        assert_eq!(
+            received.field(19),
+            Some(&HeaderField::SessionId(session_id)),
+            "the session id must be translated back to the local session id"
+        );
+        assert_eq!(
+            received.decode_body().unwrap(),
+            vec![Value::String("from-service".to_owned())]
+        );
+
+        eprintln!("DBG chirp-client-ok");
+        let lost_wait = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { receive_member(&client, "SessionLostWithReason").await })
+        };
+        service.disconnect().await;
+        assert_eq!(
+            discovery.recv().await.unwrap(),
+            DiscoveryEvent::LostAdvertisedName {
+                name: "org.example.Relayed".to_owned(),
+                transport: u16::MAX,
+                name_prefix: "org.example".to_owned(),
+            }
+        );
+        let lost = lost_wait.await.unwrap();
+        assert_eq!(
+            lost.decode_body().unwrap(),
+            vec![Value::UInt32(session_id), Value::UInt32(1)]
+        );
+
+        client.disconnect().await;
+        task_a.abort();
+        task_b.abort();
+        let _ = task_a.await;
+        let _ = task_b.await;
+    }
+
+    #[tokio::test]
+    async fn relay_synchronizes_match_rules_and_late_advertisements() {
+        let router_a = Router::bind("127.0.0.1:0").await.unwrap();
+        let address_a = router_a.local_addr().unwrap();
+        let router_b = Router::bind("127.0.0.1:0").await.unwrap();
+        let address_b = router_b.local_addr().unwrap();
+        let task_a = tokio::spawn(router_a.run());
+        router_b.connect_relay(address_a).await.unwrap();
+        let task_b = tokio::spawn(router_b.run());
+
+        let subscriber = Arc::new(connect(address_a).await);
+        let mut receiver = subscriber
+            .subscribe_signal(None, "/org/example", "org.example.Events", "Fired", None)
+            .await
+            .unwrap();
+        let (reply, mut discovery) = subscriber
+            .find_advertised_name("org.example")
+            .await
+            .unwrap();
+        assert_eq!(reply, FindAdvertisedNameReply::Success);
+
+        let emitter = Arc::new(connect(address_b).await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        emitter
+            .send(sessionless_signal("org.example.Events"))
+            .await
+            .unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(5), subscriber.receive())
+            .await
+            .expect("the synced match rule should deliver the peer signal")
+            .unwrap();
+        assert_eq!(
+            delivered.field(2),
+            Some(&HeaderField::Interface("org.example.Events".to_owned()))
+        );
+        let sender = match delivered.field(7) {
+            Some(HeaderField::Sender(sender)) => sender.clone(),
+            other => panic!("expected a sender header, got {other:?}"),
+        };
+
+        emitter.request_name("org.example.Late", 0).await.unwrap();
+        assert_eq!(
+            call_bus_service(
+                &emitter,
+                "AdvertiseName",
+                "sq",
+                &[
+                    Value::String("org.example.Late".to_owned()),
+                    Value::UInt16(0x0100),
+                ],
+            )
+            .await
+            .unwrap(),
+            vec![Value::UInt32(1)]
+        );
+        assert_eq!(
+            discovery.recv().await.unwrap(),
+            DiscoveryEvent::FoundAdvertisedName {
+                name: "org.example.Late".to_owned(),
+                transport: u16::MAX,
+                name_prefix: "org.example".to_owned(),
+            }
+        );
+        let owner = call_dbus_service(
+            &subscriber,
+            "GetNameOwner",
+            "s",
+            &[Value::String("org.example.Late".to_owned())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(owner, vec![Value::String(sender)]);
+
+        receiver.unsubscribe().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut second = sessionless_signal("org.example.Events");
+        second.body =
+            alljoyn_wire::encode_body(Endian::Little, "s", &[Value::String("second".to_owned())])
+                .unwrap();
+        emitter.send(second).await.unwrap();
+        let missed = tokio::time::timeout(Duration::from_millis(300), subscriber.receive()).await;
+        assert!(
+            missed.is_err(),
+            "signal must not be delivered after RemoveMatch synced to the peer"
+        );
+
+        subscriber.disconnect().await;
+        emitter.disconnect().await;
+        task_a.abort();
+        task_b.abort();
+        let _ = task_a.await;
+        let _ = task_b.await;
     }
 }

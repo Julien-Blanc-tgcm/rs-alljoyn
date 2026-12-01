@@ -235,7 +235,7 @@ fn parse_fields(bytes: &[u8], endian: Endian) -> Result<Vec<HeaderField>, Decode
             (7, "s") => HeaderField::Sender(read_string(bytes, &mut offset, endian)?),
             (8, "g") => HeaderField::Signature(read_signature(bytes, &mut offset)?),
             (9, "u") => HeaderField::UnixFds(read_u32_aligned(bytes, &mut offset, endian)?),
-            (13, "u") => HeaderField::SessionId(read_u32_aligned(bytes, &mut offset, endian)?),
+            (19, "u") => HeaderField::SessionId(read_u32_aligned(bytes, &mut offset, endian)?),
             (0, _) => return Err(DecodeError::InvalidHeader("field code zero is invalid")),
             (10..=u8::MAX, _) => {
                 crate::body::skip_value(bytes, &mut offset, endian, &signature)?;

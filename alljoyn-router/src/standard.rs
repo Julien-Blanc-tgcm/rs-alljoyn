@@ -12,9 +12,9 @@ use alljoyn_wire::{encode_body, Endian, HeaderField, Message, MessageType, Signa
 use crate::matches::MatchRule;
 use crate::names::{
     is_valid_well_known_name, AdvertiseOutcome, CANCEL_FIND_FAILED, FIND_ALREADY_DISCOVERING,
-    FIND_SUCCESS, RELEASE_NOT_OWNER,
+    FIND_SUCCESS, RELEASE_NOT_OWNER, RELEASE_RELEASED, REQUEST_PRIMARY_OWNER,
 };
-use crate::{RouterInner, ALLJOYN_BUS_SERVICE, DBUS_PEER_SERVICE, DBUS_SERVICE};
+use crate::{trace, RouterInner, ALLJOYN_BUS_SERVICE, DBUS_PEER_SERVICE, DBUS_SERVICE};
 
 /// How long the router waits for the host's `AcceptSession` answer before
 /// rejecting the join.
@@ -98,6 +98,15 @@ async fn build_response(
             if let Some(transport) = lost {
                 announcements.extend(lost_signals(inner, name, transport).await);
             }
+            if disposition == REQUEST_PRIMARY_OWNER && !inner.is_relay_name(source).await {
+                let _ = inner
+                    .sync_events
+                    .send(crate::relay::SyncEvent::NameChanged {
+                        name: name.clone(),
+                        old_owner: String::new(),
+                        new_owner: source.to_owned(),
+                    });
+            }
             (
                 method_return(source, request, "u", u32_body(disposition)),
                 announcements,
@@ -111,14 +120,24 @@ async fn build_response(
             let [Value::String(name)] = args.as_slice() else {
                 return (invalid_args(source, request), Vec::new());
             };
-            let (disposition, lost) = if name == DBUS_SERVICE || name == ALLJOYN_BUS_SERVICE {
-                (RELEASE_NOT_OWNER, None)
-            } else {
-                inner.names.lock().await.release(name, source)
-            };
+            let (disposition, lost, promoted) =
+                if name == DBUS_SERVICE || name == ALLJOYN_BUS_SERVICE {
+                    (RELEASE_NOT_OWNER, None, None)
+                } else {
+                    inner.names.lock().await.release(name, source)
+                };
             let mut announcements = Vec::new();
             if let Some(transport) = lost {
                 announcements.extend(lost_signals(inner, name, transport).await);
+            }
+            if disposition == RELEASE_RELEASED && !inner.is_relay_name(source).await {
+                let _ = inner
+                    .sync_events
+                    .send(crate::relay::SyncEvent::NameChanged {
+                        name: name.clone(),
+                        old_owner: source.to_owned(),
+                        new_owner: promoted.unwrap_or_default(),
+                    });
             }
             (
                 method_return(source, request, "u", u32_body(disposition)),
@@ -228,6 +247,13 @@ async fn build_response(
                 .entry(source.to_owned())
                 .or_default()
                 .push(parsed.clone());
+            if !inner.is_relay_name(source).await {
+                let _ = inner.sync_events.send(crate::relay::SyncEvent::RuleAdded {
+                    rule: parsed.raw().to_owned(),
+                    source: source.to_owned(),
+                });
+            }
+            crate::discovery::ensure_interest_links(inner).await;
             let mut announcements = Vec::new();
             if parsed.wants_sessionless() {
                 let cache = inner.sessionless_cache.lock().await;
@@ -277,6 +303,14 @@ async fn build_response(
             };
             drop(rules);
             if removed {
+                if !inner.is_relay_name(source).await {
+                    let _ = inner
+                        .sync_events
+                        .send(crate::relay::SyncEvent::RuleRemoved {
+                            rule: rule.clone(),
+                            source: source.to_owned(),
+                        });
+                }
                 (method_return(source, request, "", Vec::new()), Vec::new())
             } else {
                 (
@@ -355,14 +389,25 @@ async fn build_response(
             let [Value::String(prefix)] = args.as_slice() else {
                 return (invalid_args(source, request), Vec::new());
             };
-            let already_discovering = inner.names.lock().await.find(prefix, source);
+            // The reference `AllJoynObj::FindAdvertisedName` appends the name
+            // service wildcard to the requested string before storing or
+            // forwarding it, so an empty request discovers every name and a
+            // prefix discovers everything under it.
+            let pattern = crate::discovery::discovery_pattern(prefix);
+            let already_discovering = inner.names.lock().await.find(&pattern, source);
             if already_discovering {
                 return (
                     method_return(source, request, "u", u32_body(FIND_ALREADY_DISCOVERING)),
                     Vec::new(),
                 );
             }
-            let matches = inner.names.lock().await.advertised_matching_prefix(prefix);
+            crate::discovery::send_find(inner, &pattern).await;
+            crate::discovery::ensure_interest_links(inner).await;
+            let matches = inner
+                .names
+                .lock()
+                .await
+                .advertised_matching_prefix(&pattern);
             let announcements = matches
                 .into_iter()
                 .map(|(name, transport)| {
@@ -373,7 +418,7 @@ async fn build_response(
                             "FoundAdvertisedName",
                             &name,
                             transport,
-                            prefix,
+                            &pattern,
                             source,
                         ),
                     )
@@ -447,20 +492,47 @@ async fn build_response(
             let Some(destroyed) = inner.sessions.lock().await.leave(*session_id, source) else {
                 return (method_return(source, request, "u", u32_body(2)), Vec::new());
             };
-            let announcements = destroyed
-                .into_iter()
-                .filter(|(member, _)| member != source)
-                .map(|(member, id)| {
-                    (
-                        member,
-                        session_lost_signal(
-                            inner.forward_serial(),
-                            id,
-                            SESSION_LOST_REASON_SESSION_END,
-                        ),
-                    )
-                })
-                .collect();
+            let mirrored = inner
+                .remote_sessions
+                .lock()
+                .await
+                .remote_of_local(*session_id);
+            if let Some((link_id, remote_id)) = &mirrored {
+                crate::relay::send_detach_session(inner, link_id, *remote_id, source).await;
+            }
+            if !destroyed.is_empty() {
+                inner.remote_sessions.lock().await.remove_local(*session_id);
+            }
+            let mut announcements = Vec::new();
+            for (member, id) in destroyed {
+                if member == source {
+                    continue;
+                }
+                if inner.is_relay_name(&member).await {
+                    if mirrored.is_none() {
+                        let owner_link = inner.relays.lock().await.manages(&member);
+                        if let Some(link_id) = owner_link {
+                            crate::relay::send_session_lost_to_link(
+                                inner,
+                                &link_id,
+                                id,
+                                &member,
+                                SESSION_LOST_REASON_SESSION_END,
+                            )
+                            .await;
+                        }
+                    }
+                    continue;
+                }
+                announcements.push((
+                    member,
+                    session_lost_signal(
+                        inner.forward_serial(),
+                        id,
+                        SESSION_LOST_REASON_SESSION_END,
+                    ),
+                ));
+            }
             (
                 method_return(
                     source,
@@ -493,7 +565,8 @@ async fn build_response(
             let [Value::String(prefix)] = args.as_slice() else {
                 return (invalid_args(source, request), Vec::new());
             };
-            let cancelled = inner.names.lock().await.cancel_find(prefix, source);
+            let pattern = crate::discovery::discovery_pattern(prefix);
+            let cancelled = inner.names.lock().await.cancel_find(&pattern, source);
             (
                 method_return(
                     source,
@@ -509,15 +582,18 @@ async fn build_response(
             method_return(source, request, "s", string_body(&inner.guid)),
             Vec::new(),
         ),
-        _ => (
-            error_reply(
-                source,
-                request,
-                "org.freedesktop.DBus.Error.UnknownMethod",
-                &format!("interface {interface} has no member {member}"),
-            ),
-            Vec::new(),
-        ),
+        _ => {
+            trace::warn!("no handler for bus service call to {interface}.{member} from {source}");
+            (
+                error_reply(
+                    source,
+                    request,
+                    "org.freedesktop.DBus.Error.UnknownMethod",
+                    &format!("interface {interface} has no member {member}"),
+                ),
+                Vec::new(),
+            )
+        }
     }
 }
 
@@ -552,7 +628,7 @@ async fn ping_name(inner: &Arc<RouterInner>, name: &str) -> u32 {
 
 /// Builds one `FoundAdvertisedName` signal per discovery subscription
 /// matching `name`.
-async fn found_signals(
+pub(crate) async fn found_signals(
     inner: &Arc<RouterInner>,
     name: &str,
     transport: u16,
@@ -582,7 +658,7 @@ async fn found_signals(
 /// Builds one `LostAdvertisedName` signal per discovery subscription
 /// matching `name`; used when an advertisement is withdrawn or its owner
 /// disconnects.
-async fn lost_signals(
+pub(crate) async fn lost_signals(
     inner: &Arc<RouterInner>,
     name: &str,
     transport: u16,
@@ -612,7 +688,8 @@ async fn lost_signals(
 /// Builds a `FoundAdvertisedName` or `LostAdvertisedName` signal
 /// (signature `sqs`: name, transport, matched prefix) addressed to one finder.
 /// JoinSession reply with a failure disposition and an empty options array.
-fn join_failed_reply(source: &str, request: &Message, disposition: u32) -> Message {
+pub(crate) fn join_failed_reply(source: &str, request: &Message, disposition: u32) -> Message {
+    trace::warn!("join request from {source} failed with disposition {disposition}");
     method_return(
         source,
         request,
@@ -630,7 +707,7 @@ fn join_failed_reply(source: &str, request: &Message, disposition: u32) -> Messa
 
 /// JoinSession reply for an accepted join: disposition 1, the session id and
 /// the options joined (always empty here).
-fn join_success_reply(source: &str, request: &Message, session_id: u32) -> Message {
+pub(crate) fn join_success_reply(source: &str, request: &Message, session_id: u32) -> Message {
     method_return(
         source,
         request,
@@ -646,7 +723,7 @@ fn join_success_reply(source: &str, request: &Message, session_id: u32) -> Messa
     )
 }
 
-fn empty_options() -> Value {
+pub(crate) fn empty_options() -> Value {
     Value::Array {
         element_type: SignatureType::DictEntry(
             Box::new(SignatureType::String),
@@ -693,6 +770,74 @@ pub(crate) fn session_lost_signal(serial: u32, session_id: u32, reason: u32) -> 
     }
 }
 
+/// Asks the host of a freshly created session whether it accepts the joiner,
+/// through the `org.alljoyn.Bus.Peer.Session.AcceptSession` call. Returns
+/// whether the host accepted before the timeout.
+pub(crate) async fn consult_accept_session(
+    inner: &Arc<RouterInner>,
+    host_unique: &str,
+    session_id: u32,
+    port: u16,
+    joiner: &str,
+    options: &Value,
+) -> bool {
+    let accept_serial = inner.forward_serial();
+    let (accept_reply, accept_reply_rx) = tokio::sync::oneshot::channel();
+    inner
+        .pending_accepts
+        .lock()
+        .await
+        .insert((host_unique.to_owned(), accept_serial), accept_reply);
+    let accept_call = Message {
+        endian: Endian::Little,
+        message_type: MessageType::MethodCall,
+        flags: 0,
+        version: 1,
+        serial: accept_serial,
+        fields: vec![
+            HeaderField::Path("/org/alljoyn/Bus/Peer".to_owned()),
+            HeaderField::Interface("org.alljoyn.Bus.Peer.Session".to_owned()),
+            HeaderField::Member("AcceptSession".to_owned()),
+            HeaderField::Sender(ALLJOYN_BUS_SERVICE.to_owned()),
+            HeaderField::Destination(host_unique.to_owned()),
+            HeaderField::Signature("qusa{sv}".to_owned()),
+        ],
+        body: encode_ok(
+            "qusa{sv}",
+            &[
+                Value::UInt16(port),
+                Value::UInt32(session_id),
+                string_value(joiner),
+                options.clone(),
+            ],
+        ),
+    };
+    if !send_to_client(inner, host_unique, accept_call).await {
+        inner
+            .pending_accepts
+            .lock()
+            .await
+            .remove(&(host_unique.to_owned(), accept_serial));
+        return false;
+    }
+    let accepted = match timeout(ACCEPT_SESSION_TIMEOUT, accept_reply_rx).await {
+        Ok(Ok(accepted)) => {
+            trace::debug!("AcceptSession for session {session_id}: {accepted}");
+            accepted
+        }
+        _ => {
+            trace::warn!("AcceptSession for session {session_id} timed out or failed");
+            false
+        }
+    };
+    inner
+        .pending_accepts
+        .lock()
+        .await
+        .remove(&(host_unique.to_owned(), accept_serial));
+    accepted
+}
+
 /// Performs the full join flow: resolve the host, check the bound port, ask
 /// the host through `org.alljoyn.Bus.Peer.Session.AcceptSession`, then create
 /// the session, reply to the joiner and signal `SessionJoined` to the host.
@@ -709,14 +854,17 @@ async fn join_session(
         return (invalid_args(source, request), Vec::new());
     };
     let Some(host_unique) = crate::resolve_destination(inner, host).await else {
-        return (
-            join_failed_reply(source, request, crate::sessions::DISPOSITION_FAILED),
-            Vec::new(),
-        );
+        return crate::discovery::join_discovered(inner, source, request, host, *port, options)
+            .await;
     };
+    let relay_link = inner.relays.lock().await.manages(&host_unique);
+    if let Some(link_id) = relay_link {
+        return crate::relay::join_remote(inner, &link_id, source, request, host, *port, options)
+            .await;
+    }
     let Some(_multipoint) = inner.sessions.lock().await.can_join(&host_unique, *port) else {
         return (
-            join_failed_reply(source, request, crate::sessions::DISPOSITION_FAILED),
+            join_failed_reply(source, request, crate::sessions::DISPOSITION_NO_SESSION),
             Vec::new(),
         );
     };
@@ -725,59 +873,7 @@ async fn join_session(
         .lock()
         .await
         .create_session(&host_unique, *port);
-    let accept_serial = inner.forward_serial();
-    let (accept_reply, accept_reply_rx) = tokio::sync::oneshot::channel();
-    inner
-        .pending_accepts
-        .lock()
-        .await
-        .insert((host_unique.clone(), accept_serial), accept_reply);
-    let accept_call = Message {
-        endian: Endian::Little,
-        message_type: MessageType::MethodCall,
-        flags: 0,
-        version: 1,
-        serial: accept_serial,
-        fields: vec![
-            HeaderField::Path("/org/alljoyn/Bus/Peer".to_owned()),
-            HeaderField::Interface("org.alljoyn.Bus.Peer.Session".to_owned()),
-            HeaderField::Member("AcceptSession".to_owned()),
-            HeaderField::Sender(ALLJOYN_BUS_SERVICE.to_owned()),
-            HeaderField::Destination(host_unique.clone()),
-            HeaderField::Signature("qusa{sv}".to_owned()),
-        ],
-        body: encode_ok(
-            "qusa{sv}",
-            &[
-                Value::UInt16(*port),
-                Value::UInt32(session_id),
-                string_value(source),
-                options.clone(),
-            ],
-        ),
-    };
-    if !send_to_client(inner, &host_unique, accept_call).await {
-        inner
-            .pending_accepts
-            .lock()
-            .await
-            .remove(&(host_unique, accept_serial));
-        inner.sessions.lock().await.abandon(session_id);
-        return (
-            join_failed_reply(source, request, crate::sessions::DISPOSITION_FAILED),
-            Vec::new(),
-        );
-    }
-    let accepted = match timeout(ACCEPT_SESSION_TIMEOUT, accept_reply_rx).await {
-        Ok(Ok(accepted)) => accepted,
-        _ => false,
-    };
-    inner
-        .pending_accepts
-        .lock()
-        .await
-        .remove(&(host_unique.clone(), accept_serial));
-    if !accepted {
+    if !consult_accept_session(inner, &host_unique, session_id, *port, source, options).await {
         inner.sessions.lock().await.abandon(session_id);
         return (
             join_failed_reply(source, request, crate::sessions::DISPOSITION_REJECTED),
@@ -812,6 +908,9 @@ async fn join_session(
             ],
         ),
     };
+    trace::info!(
+        "session {session_id} created for joiner {source} on host {host_unique} port {port}"
+    );
     (
         join_success_reply(source, request, session_id),
         vec![(host_unique, joined)],
@@ -844,7 +943,7 @@ pub(crate) fn discovery_signal(
             &[
                 string_value(name),
                 Value::UInt16(transport),
-                string_value(prefix),
+                string_value(crate::discovery::strip_wildcard(prefix)),
             ],
         ),
     }
