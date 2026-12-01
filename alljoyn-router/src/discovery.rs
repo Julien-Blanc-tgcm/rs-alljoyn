@@ -85,9 +85,9 @@
 //! records carrying the TCP port, burst identifiers). Despite the `.local.`
 //! naming, it is *not* standard mDNS: the packets carry an AllJoyn protocol
 //! version, custom record payloads and unsolicited responses, so no
-//! off-the-shelf mDNS crate interoperates with it. Implementing version 2 is
-//! planned as a follow-up step; it would add duplicate suppression and
-//! unicast refreshes to the discovery mechanisms provided here.
+//! off-the-shelf mDNS crate interoperates with it. This module only speaks
+//! version 0; version 2 lives in [`crate::mdns`], and
+//! [`DiscoveryProtocols`] selects which versions the router speaks.
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -97,6 +97,7 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::mdns;
 use crate::names::is_valid_well_known_name;
 use crate::standard;
 use crate::trace;
@@ -120,6 +121,10 @@ const ANNOUNCEMENT_TTL: u8 = 120;
 /// bursts announcements on every change; a shorter period keeps newly
 /// started peers up to date without measurable traffic.
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The period of the version 2 multicast announcements, two thirds of the
+/// [`mdns::ADVERTISEMENT_TTL`], like the reference `RetransmitHandler`.
+const V2_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(40);
 
 /// How often a `WhoHas` question is repeated after a local client starts
 /// discovering, mirroring the reference burst retransmissions.
@@ -759,6 +764,23 @@ impl DiscoveredPeers {
     }
 }
 
+/// The name service protocols the router should speak on the local network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscoveryProtocols {
+    /// The AllJoyn legacy name service (UDP multicast 224.0.0.113:9956),
+    /// spoken by every reference daemon.
+    pub v0: bool,
+    /// The mDNS-based name service (UDP multicast 224.0.0.251:5353), the
+    /// version 2 of the reference `IpNameServiceImpl`.
+    pub v2: bool,
+}
+
+impl Default for DiscoveryProtocols {
+    fn default() -> Self {
+        Self { v0: true, v2: true }
+    }
+}
+
 /// Commands sent to the name service task by the router services.
 pub(crate) enum Command {
     /// Announce the local names now.
@@ -797,17 +819,15 @@ pub(crate) async fn process_packet(
             Some(ip) => SocketAddr::from((ip, answer.port)),
             None => SocketAddr::new(source.ip(), answer.port),
         };
-        let delta = inner.discovered.lock().await.update(
+        handle_announcement(
+            inner,
             &answer.guid,
             address,
             &answer.names,
             true,
             packet.timer == 0,
-            Instant::now(),
-        );
-        merge_imports(inner, &crate::controller_name(&answer.guid), &delta).await;
-        report_delta(inner, &delta).await;
-        ensure_interest_links(inner).await;
+        )
+        .await;
     }
     for question in &packet.questions {
         let matches = local_advertised_names(inner)
@@ -833,6 +853,32 @@ pub(crate) async fn process_packet(
             );
         }
     }
+}
+
+/// Records an announcement from a routing node, whichever name service
+/// protocol delivered it: updates the peer table, imports the found names
+/// under the peer controller name, reports the delta to the local discovery
+/// subscribers, and links to the peer when a local client has expressed an
+/// interest.
+async fn handle_announcement(
+    inner: &Arc<RouterInner>,
+    guid: &str,
+    address: SocketAddr,
+    names: &[String],
+    complete: bool,
+    withdraw: bool,
+) {
+    let delta = inner.discovered.lock().await.update(
+        guid,
+        address,
+        names,
+        complete,
+        withdraw,
+        Instant::now(),
+    );
+    merge_imports(inner, &crate::controller_name(guid), &delta).await;
+    report_delta(inner, &delta).await;
+    ensure_interest_links(inner).await;
 }
 
 /// The port a bound name service socket sends from; only used to build
@@ -939,6 +985,154 @@ async fn announce(socket: &UdpSocket, inner: &Arc<RouterInner>, port: u16) {
     }
 }
 
+/// Sends one version 2 multicast announcement: an mDNS response describing
+/// the bus endpoint and the locally advertised names.
+async fn announce_v2(inner: &Arc<RouterInner>, socket: &UdpSocket, port: u16, packet_id: u16) {
+    let names = local_advertised_names(inner).await;
+    let Some(address) = probe_source_address() else {
+        trace::warn!("no IPv4 source address for the version 2 announcement");
+        return;
+    };
+    let Some(message) = mdns::advertisement(
+        &inner.guid,
+        port,
+        address,
+        &names,
+        mdns::ADVERTISEMENT_TTL,
+        packet_id,
+    ) else {
+        return;
+    };
+    let packet = match message.to_vec() {
+        Ok(packet) => packet,
+        Err(error) => {
+            trace::warn!("version 2 announcement encoding failed: {error}");
+            return;
+        }
+    };
+    match socket
+        .send_to(&packet, (mdns::MULTICAST_GROUP, mdns::MULTICAST_PORT))
+        .await
+    {
+        Ok(_) => trace::debug!(
+            "announced {} name(s) on {}:{}",
+            names.len(),
+            mdns::MULTICAST_GROUP,
+            mdns::MULTICAST_PORT
+        ),
+        Err(error) => trace::warn!("version 2 announcement failed: {error}"),
+    }
+}
+
+/// Finds the local IPv4 address a multicast datagram would leave through,
+/// by connecting a throwaway UDP socket to the multicast group and reading
+/// the resulting local address; the reference relies on the same trick.
+fn probe_source_address() -> Option<std::net::Ipv4Addr> {
+    let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    probe
+        .connect((mdns::MULTICAST_GROUP, mdns::MULTICAST_PORT))
+        .ok()?;
+    match probe.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(address) => Some(address),
+        std::net::IpAddr::V6(_) => None,
+    }
+}
+
+/// Sends one version 2 search query, the mDNS equivalent of a `WhoHas`
+/// question, three times one second apart with the same `sid` like the v0
+/// question burst.
+async fn send_search_v2(
+    inner: &Arc<RouterInner>,
+    socket: &UdpSocket,
+    patterns: &[String],
+    packet_id: u16,
+) {
+    let Some(address) = probe_source_address() else {
+        return;
+    };
+    let Some(message) = mdns::search(
+        &inner.guid,
+        patterns,
+        packet_id,
+        Some((address, responder_port(socket))),
+    ) else {
+        return;
+    };
+    let packet = match message.to_vec() {
+        Ok(packet) => packet,
+        Err(error) => {
+            trace::warn!("version 2 search encoding failed: {error}");
+            return;
+        }
+    };
+    for attempt in 0..FIND_RETRIES {
+        if attempt > 0 {
+            tokio::time::sleep(FIND_RETRY_INTERVAL).await;
+        }
+        if let Err(error) = socket
+            .send_to(&packet, (mdns::MULTICAST_GROUP, mdns::MULTICAST_PORT))
+            .await
+        {
+            trace::warn!("version 2 search failed: {error}");
+            break;
+        }
+    }
+    trace::debug!("asked the mDNS network for {patterns:?}");
+}
+
+/// Answers one version 2 search query with an advertisement of the locally
+/// advertised names matching the query criteria, unicast to the endpoint the
+/// searcher announced in its sender info when it provided one, multicast
+/// otherwise, like the reference `HandleSearchQuery`.
+async fn respond_to_query_v2(
+    inner: &Arc<RouterInner>,
+    socket: &UdpSocket,
+    port: u16,
+    query: mdns::SearchQuery,
+    packet_id: u16,
+) {
+    let names = local_advertised_names(inner)
+        .await
+        .into_iter()
+        .filter(|name| mdns::matches(std::slice::from_ref(name), &query.patterns))
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return;
+    }
+    let Some(address) = probe_source_address() else {
+        return;
+    };
+    let Some(message) = mdns::advertisement(
+        &inner.guid,
+        port,
+        address,
+        &names,
+        mdns::ADVERTISEMENT_TTL,
+        packet_id,
+    ) else {
+        return;
+    };
+    let packet = match message.to_vec() {
+        Ok(packet) => packet,
+        Err(error) => {
+            trace::warn!("version 2 answer encoding failed: {error}");
+            return;
+        }
+    };
+    let destination = query.reply.unwrap_or(SocketAddr::from((
+        mdns::MULTICAST_GROUP,
+        mdns::MULTICAST_PORT,
+    )));
+    match socket.send_to(&packet, destination).await {
+        Ok(_) => trace::debug!(
+            "answered a version 2 search from {} with {} name(s)",
+            destination,
+            names.len()
+        ),
+        Err(error) => trace::warn!("version 2 answer failed: {error}"),
+    }
+}
+
 /// Binds the name service socket: one UDP socket on the multicast port,
 /// joined to the AllJoyn multicast group, shareable with other daemons on
 /// the same host.
@@ -956,26 +1150,64 @@ pub(crate) async fn bind_socket() -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(std::net::UdpSocket::from(socket))
 }
 
+/// Binds the version 2 name service socket: one UDP socket on the IANA mDNS
+/// port, joined to the mDNS multicast group, shareable with other daemons
+/// and with the system mDNS responder on the same host.
+pub(crate) async fn bind_mdns_socket() -> std::io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, mdns::MULTICAST_PORT)).into())?;
+    socket.join_multicast_v4(&mdns::MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)?;
+    socket.set_multicast_loop_v4(true)?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(std::net::UdpSocket::from(socket))
+}
+
 /// Runs the name service until the process ends: periodic and triggered
 /// announcements, reception of peer packets, repetition of discovery
 /// questions and expiry of silent peers. `port` is the bus-to-bus TCP port
-/// announced to the peers.
+/// announced to the peers; `v0` and `mdns` are the sockets of the enabled
+/// protocol versions.
 pub(crate) async fn run(
     inner: Arc<RouterInner>,
-    socket: UdpSocket,
+    v0: Option<UdpSocket>,
+    mdns_socket: Option<UdpSocket>,
     port: u16,
     mut commands: mpsc::Receiver<Command>,
+    protocols: DiscoveryProtocols,
 ) {
-    announce(&socket, &inner, port).await;
+    let mut packet_id: u16 = 0;
+    if let Some(socket) = v0.as_ref() {
+        announce(socket, &inner, port).await;
+    }
+    if let Some(socket) = mdns_socket.as_ref() {
+        packet_id = packet_id.wrapping_add(1);
+        announce_v2(&inner, socket, port, packet_id).await;
+    }
     let mut interval = tokio::time::interval(ANNOUNCE_INTERVAL);
     let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_triggered = Instant::now();
+    let mut v2_interval = tokio::time::interval(V2_ANNOUNCE_INTERVAL);
+    v2_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut buffer = vec![0u8; 1500];
+    let mut mdns_buffer = vec![0u8; 1500];
     loop {
         tokio::select! {
-            _ = interval.tick() => announce(&socket, &inner, port).await,
+            _ = interval.tick(), if v0.is_some() => {
+                announce(v0.as_ref().unwrap(), &inner, port).await;
+            }
+            _ = v2_interval.tick(), if mdns_socket.is_some() => {
+                packet_id = packet_id.wrapping_add(1);
+                announce_v2(&inner, mdns_socket.as_ref().unwrap(), port, packet_id).await;
+            }
             _ = sweep.tick() => {
                 let now = Instant::now();
                 let expired = inner.discovered.lock().await.expire(now);
@@ -997,18 +1229,28 @@ pub(crate) async fn run(
                     };
                     report_delta(&inner, &delta).await;
                 }
-                for peer in inner.discovered.lock().await.peers_to_poke(now) {
-                    let packet = NsPacket {
-                        timer: 0,
-                        questions: vec![WhoHas {
-                            names: peer.names.iter().cloned().collect(),
-                        }],
-                        answers: Vec::new(),
-                    };
-                    if let Err(error) = socket.send_to(&packet.encode(), peer.address).await {
-                        trace::warn!("keepalive question to {} failed: {error}", peer.address);
-                    } else {
-                        trace::debug!("poked silent routing node {} at {}", peer.guid, peer.address);
+                if protocols.v0 {
+                    let v0_socket = v0.as_ref();
+                    for peer in inner.discovered.lock().await.peers_to_poke(now) {
+                        let Some(socket) = v0_socket else {
+                            break;
+                        };
+                        let packet = NsPacket {
+                            timer: 0,
+                            questions: vec![WhoHas {
+                                names: peer.names.iter().cloned().collect(),
+                            }],
+                            answers: Vec::new(),
+                        };
+                        if let Err(error) = socket.send_to(&packet.encode(), peer.address).await {
+                            trace::warn!("keepalive question to {} failed: {error}", peer.address);
+                        } else {
+                            trace::debug!(
+                                "poked silent routing node {} at {}",
+                                peer.guid,
+                                peer.address
+                            );
+                        }
                     }
                 }
             }
@@ -1016,7 +1258,13 @@ pub(crate) async fn run(
                 Some(Command::Announce) => {
                     if last_triggered.elapsed() >= MIN_TRIGGER_INTERVAL {
                         last_triggered = Instant::now();
-                        announce(&socket, &inner, port).await;
+                        if let Some(socket) = v0.as_ref() {
+                            announce(socket, &inner, port).await;
+                        }
+                        if let Some(socket) = mdns_socket.as_ref() {
+                            packet_id = packet_id.wrapping_add(1);
+                            announce_v2(&inner, socket, port, packet_id).await;
+                        }
                     }
                 }
                 Some(Command::Dial { address, reply }) => {
@@ -1027,30 +1275,42 @@ pub(crate) async fn run(
                     });
                 }
                 Some(Command::Find(prefix)) => {
-                    let packet = NsPacket::question(&prefix);
-                    for attempt in 0..FIND_RETRIES {
-                        if attempt > 0 {
-                            tokio::time::sleep(FIND_RETRY_INTERVAL).await;
+                    if let Some(socket) = v0.as_ref() {
+                        let packet = NsPacket::question(&prefix);
+                        for attempt in 0..FIND_RETRIES {
+                            if attempt > 0 {
+                                tokio::time::sleep(FIND_RETRY_INTERVAL).await;
+                            }
+                            if let Err(error) = socket
+                                .send_to(&packet.encode(), (MULTICAST_GROUP, MULTICAST_PORT))
+                                .await
+                            {
+                                trace::warn!("discovery question failed: {error}");
+                                break;
+                            }
                         }
-                        if let Err(error) = socket
-                            .send_to(&packet.encode(), (MULTICAST_GROUP, MULTICAST_PORT))
-                            .await
-                        {
-                            trace::warn!("discovery question failed: {error}");
-                            break;
-                        }
+                        trace::debug!("asked who advertises {prefix}");
                     }
-                    trace::debug!("asked who advertises {prefix}");
+                    if let Some(socket) = mdns_socket.as_ref() {
+                        packet_id = packet_id.wrapping_add(1);
+                        send_search_v2(&inner, socket, &[prefix], packet_id).await;
+                    }
                 }
                 None => return,
             },
-            result = socket.recv_from(&mut buffer) => match result {
+            result = async {
+                match v0.as_ref() {
+                    Some(socket) => socket.recv_from(&mut buffer).await,
+                    None => std::future::pending().await,
+                }
+            } => match result {
                 Ok((size, source)) => {
+                    let socket = v0.as_ref().unwrap();
                     if let Some(packet) = NsPacket::decode(&buffer[..size]) {
-                        process_packet(&inner, source, &socket, &packet).await;
+                        process_packet(&inner, source, socket, &packet).await;
                         if !packet.answers.is_empty() && last_triggered.elapsed() >= MIN_TRIGGER_INTERVAL {
                             last_triggered = Instant::now();
-                            announce(&socket, &inner, port).await;
+                            announce(socket, &inner, port).await;
                         }
                     } else {
                         trace::debug!(
@@ -1061,18 +1321,92 @@ pub(crate) async fn run(
                 }
                 Err(error) => trace::warn!("name service reception failed: {error}"),
             },
+            result = async {
+                match mdns_socket.as_ref() {
+                    Some(socket) => socket.recv_from(&mut mdns_buffer).await,
+                    None => std::future::pending().await,
+                }
+            } => match result {
+                Ok((size, source)) => {
+                    handle_mdns_packet(&inner, mdns_socket.as_ref().unwrap(), port, &mut packet_id, &mdns_buffer[..size], source).await;
+                }
+                Err(error) => trace::warn!("mDNS reception failed: {error}"),
+            },
         }
     }
 }
 
-/// Starts the name service for the router: binds the multicast socket,
-/// spawns the announcement and reception tasks, and keeps the command
-/// channel in the router state for the discovery services.
-pub(crate) async fn enable(inner: &Arc<RouterInner>, port: u16) -> Result<(), std::io::Error> {
-    let socket = bind_socket().await?;
+/// Handles one mDNS datagram: a response from a peer becomes a peer
+/// announcement, a query for our service is answered with an advertisement
+/// of the matching names.
+async fn handle_mdns_packet(
+    inner: &Arc<RouterInner>,
+    socket: &UdpSocket,
+    port: u16,
+    packet_id: &mut u16,
+    packet: &[u8],
+    source: SocketAddr,
+) {
+    let message = match hickory_proto::op::Message::from_vec(packet) {
+        Ok(message) => message,
+        Err(error) => {
+            trace::debug!("undecodable mDNS packet from {source}: {error}");
+            return;
+        }
+    };
+    if let Some(announcement) = mdns::parse_response(&message, source, &inner.guid) {
+        trace::debug!(
+            "version 2 advertisement from routing node {} at {} ({} name(s))",
+            announcement.guid,
+            announcement.address,
+            announcement.names.len()
+        );
+        handle_announcement(
+            inner,
+            &announcement.guid,
+            announcement.address,
+            &announcement.names,
+            true,
+            announcement.withdraw,
+        )
+        .await;
+        return;
+    }
+    if let Some(query) = mdns::parse_query(&message, &inner.guid) {
+        *packet_id = packet_id.wrapping_add(1);
+        respond_to_query_v2(inner, socket, port, query, *packet_id).await;
+    }
+}
+
+/// Starts the name service for the router: binds the multicast sockets of
+/// the requested protocol versions, spawns the announcement and reception
+/// tasks, and keeps the command channel in the router state for the
+/// discovery services.
+pub(crate) async fn enable(
+    inner: &Arc<RouterInner>,
+    port: u16,
+    protocols: DiscoveryProtocols,
+) -> Result<(), std::io::Error> {
+    let v0 = if protocols.v0 {
+        Some(bind_socket().await?)
+    } else {
+        None
+    };
+    let mdns_socket = if protocols.v2 {
+        Some(bind_mdns_socket().await?)
+    } else {
+        None
+    };
     let (command_tx, command_rx) = mpsc::channel(8);
     *inner.discovery_commands.lock().await = Some(command_tx);
-    tokio::spawn(run(Arc::clone(inner), socket, port, command_rx));
+    tokio::spawn(run(
+        Arc::clone(inner),
+        v0,
+        mdns_socket,
+        port,
+        command_rx,
+        protocols,
+    ));
     let mut sync_events = inner.sync_events.subscribe();
     let announce_inner = Arc::clone(inner);
     tokio::spawn(async move {
@@ -1085,7 +1419,9 @@ pub(crate) async fn enable(inner: &Arc<RouterInner>, port: u16) -> Result<(), st
         }
     });
     trace::info!(
-        "name service enabled on {MULTICAST_GROUP}:{MULTICAST_PORT}, announcing port {port}"
+        "name service enabled (v0: {}, v2: {}), announcing port {port}",
+        protocols.v0,
+        protocols.v2
     );
     Ok(())
 }
@@ -1570,6 +1906,70 @@ mod tests {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "the router should have dialed the discovered peer for local interest"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A router restricted to the version 2 name service must discover its
+    /// peers through mDNS and link to them for interested local clients,
+    /// like the version 0 path does.
+    #[tokio::test]
+    async fn links_discovered_peers_for_local_interest_with_mdns() {
+        let host = crate::Router::bind("127.0.0.1:0").await.unwrap();
+        let host_address = host.local_addr().unwrap();
+        let host_guid = host.global_guid().to_owned();
+        tokio::spawn(host.run());
+
+        let router = crate::Router::bind("127.0.0.1:0").await.unwrap();
+        let address = router.local_addr().unwrap();
+        let inner = test_support::router_inner(&router);
+        router
+            .enable_discovery_with(crate::DiscoveryProtocols {
+                v0: false,
+                v2: true,
+            })
+            .await
+            .unwrap();
+        tokio::spawn(router.run());
+
+        use test_client::TestClient;
+        let mut subscriber = TestClient::connect(address).await.unwrap();
+        TestClient::add_match(&mut subscriber, "type='signal',sessionless='t'")
+            .await
+            .unwrap();
+        let reply = subscriber.receive().await.unwrap();
+        assert_eq!(reply.message_type, alljoyn_wire::MessageType::MethodReturn);
+
+        let advertisement = mdns::advertisement(
+            &host_guid,
+            host_address.port(),
+            Ipv4Addr::LOCALHOST,
+            &["com.acme.Device".to_owned()],
+            mdns::ADVERTISEMENT_TTL,
+            1,
+        )
+        .unwrap();
+        let sender = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        sender
+            .join_multicast_v4(&mdns::MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)
+            .unwrap();
+        sender
+            .send_to(
+                &advertisement.to_vec().unwrap(),
+                (mdns::MULTICAST_GROUP, mdns::MULTICAST_PORT),
+            )
+            .unwrap();
+
+        let link = crate::controller_name(&host_guid);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if inner.relays.lock().await.link(&link).is_some() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the router should have dialed the peer discovered with mDNS"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

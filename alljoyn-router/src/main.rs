@@ -1,4 +1,4 @@
-use alljoyn_router::{Router, TraceLevel};
+use alljoyn_router::{DiscoveryProtocols, Router, TraceLevel};
 
 /// Parsed command line of the router daemon.
 struct Arguments {
@@ -6,6 +6,7 @@ struct Arguments {
     relays: Vec<String>,
     level: Option<TraceLevel>,
     discovery: bool,
+    protocols: DiscoveryProtocols,
 }
 
 /// Parses the command line: an optional listen address, the addresses of
@@ -19,6 +20,7 @@ fn parse_arguments() -> Result<Arguments, String> {
     let mut relays: Vec<String> = Vec::new();
     let mut verbose_count = 0u32;
     let mut discovery = true;
+    let mut protocols = DiscoveryProtocols::default();
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -26,6 +28,8 @@ fn parse_arguments() -> Result<Arguments, String> {
                 std::process::exit(0);
             }
             "--no-discovery" => discovery = false,
+            "--no-v0" => protocols.v0 = false,
+            "--no-v2" => protocols.v2 = false,
             "-v" | "--verbose" => verbose_count += 1,
             "-vv" | "--debug" => verbose_count = verbose_count.max(2),
             "--trace" => verbose_count = verbose_count.max(3),
@@ -47,6 +51,7 @@ fn parse_arguments() -> Result<Arguments, String> {
         relays,
         level,
         discovery,
+        protocols,
     })
 }
 
@@ -57,11 +62,14 @@ fn print_help() {
          Runs an AllJoyn TCP message router listening on ADDRESS (default\n\
          127.0.0.1:9955), discovers other routing nodes on the local\n\
          network with the AllJoyn name service (UDP multicast\n\
-         224.0.0.113:9956), and optionally connects to RELAY addresses as\n\
+         224.0.0.113:9956) and its mDNS-based version 2 (UDP multicast\n\
+         224.0.0.251:5353), and optionally connects to RELAY addresses as\n\
          explicit bus-to-bus links.\n\
          \n\
          Options:\n\
-           --no-discovery  disable the name service\n\
+           --no-discovery  disable the name service entirely\n\
+           --no-v0         disable the legacy name service (224.0.0.113:9956)\n\
+           --no-v2         disable the mDNS name service (224.0.0.251:5353)\n\
            -v, --verbose   trace lifecycle events (info)\n\
            -vv, --debug    also trace routing decisions (debug)\n\
            --trace         also trace every message (trace)\n\
@@ -91,8 +99,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         router.global_guid()
     );
     if arguments.discovery {
-        match router.enable_discovery().await {
-            Ok(()) => println!("Name service enabled on 224.0.0.113:9956"),
+        match router.enable_discovery_with(arguments.protocols).await {
+            Ok(()) => println!(
+                "Name service enabled (v0: {}, v2: {})",
+                arguments.protocols.v0, arguments.protocols.v2
+            ),
             Err(error) => eprintln!("Name service disabled ({error})"),
         }
     }

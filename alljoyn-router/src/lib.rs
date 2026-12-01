@@ -9,7 +9,9 @@
 //! host acceptance, leave, session-scoped signal delivery), bus-to-bus
 //! relaying over TCP (see [`relay`]), and discovery of routing nodes on the
 //! local network with the version 0 IP name service of the reference
-//! implementation (see [`discovery`]).
+//! implementation (see [`discovery`]), and with its mDNS-based version 2
+//! (see [`mdns`]), selectable per version with
+//! [`DiscoveryProtocols`].
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -36,12 +38,14 @@ use alljoyn_wire::{
 
 mod discovery;
 mod matches;
+mod mdns;
 mod names;
 mod relay;
 mod sessions;
 mod standard;
 pub mod trace;
 
+pub use discovery::DiscoveryProtocols;
 pub use trace::TraceLevel;
 
 const DBUS_SERVICE: &str = "org.freedesktop.DBus";
@@ -261,9 +265,23 @@ impl Router {
     /// The port announced to the peers is the TCP listener port of this
     /// router; bind the listener on a routable interface for peers to be
     /// able to dial back. Discovery is a no-op until this method is called.
+    /// Enables the discovery of routing nodes on the local network with
+    /// every supported name service protocol.
     pub async fn enable_discovery(&self) -> Result<(), RouterError> {
+        self.enable_discovery_with(DiscoveryProtocols::default())
+            .await
+    }
+
+    /// Enables the discovery of routing nodes on the local network with the
+    /// requested name service protocols only, to restrict the router to the
+    /// legacy protocol (`v0`), to the mDNS-based one (`v2`), or to enable
+    /// both.
+    pub async fn enable_discovery_with(
+        &self,
+        protocols: DiscoveryProtocols,
+    ) -> Result<(), RouterError> {
         let port = self.local_addr()?.port();
-        discovery::enable(&self.inner, port)
+        discovery::enable(&self.inner, port, protocols)
             .await
             .map_err(RouterError::Io)
     }

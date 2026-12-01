@@ -408,14 +408,80 @@ inactif : le routeur reste un concentrateur purement local.
 
 ### Écarts par rapport à la version 0 de la référence
 
-- La version 2 du service de noms (mDNS sur le port 5353, avec burst
-  identifiers et rafraîchissements unicast) n'est pas implémentée ; deux
-  routeurs de cette implémentation se découvrent donc entre eux, mais pas
-  avec un daemon de référence qui n'émet qu'en version 2.
 - Les sondes de maintien (`QUESTION_TIME`) sont reproduites sous forme de
   questions `WhoHas` unicast, mais pas la déduplication des réponses de la
   référence : les annonces périodiques et l'expiration par TTL tiennent le
   rôle complémentaire.
+
+## Découverte réseau (service de noms IP version 2, mDNS)
+
+La version 2 du service de noms du daemon de référence
+(`IpNameServiceImpl` avec `TRANSMIT_V2`) est également implémentée, dans le
+module `alljoyn-router/src/mdns.rs`. Elle est activée par défaut en même
+temps que la version 0 ; `Router::enable_discovery_with(DiscoveryProtocols)`
+dans la librairie, et les options `--no-v0` / `--no-v2` du daemon, permettent
+de n'activer qu'une seule des deux versions, par exemple pour tester la v2
+seule :
+
+```sh
+# Daemon parlant uniquement la version 2 (mDNS)
+cargo run -p alljoyn-router -- --no-v0 127.0.0.1:9955
+```
+
+### Fil de paquets
+
+Le format DNS lui-même (en-tête de 12 octets, noms de domaine avec
+compression, enregistrements de ressources) est décodé par le crate
+`hickory-proto` ; le module ne définit que la disposition des enregistrements
+spécifiques à AllJoyn, identique à la référence :
+
+- Le routeur joint le groupe multicast mDNS `224.0.0.251` sur le port UDP
+  `5353` (réutilisation d'adresse et de port pour coexister avec d'autres
+  daemons et le résolveur mDNS du système).
+- **Annonce** (réponse mDNS, TTL d'enregistrement 120 s comme
+  `DEFAULT_DURATION`) : PTR `_alljoyn._tcp.local.` →
+  `<guid>._alljoyn._tcp.local.` et SRV de ce nom d'instance (port = port TCP
+  du bus) en section *answers* ; A de `<guid>.local.` (obligatoire : la
+  référence ignore une réponse sans adresse IPv4), TXT
+  `advertise.<guid>.local.` (groupes de transport `t_<i>=<masque hexa>`
+  suivis des `n_<i>=<nom>`, clés répétées suffixées `_n`) et TXT
+  `sender-info.<guid>.local.` (`txtvers=0`, `pv=2`, `ajpv=12`, `sid=<id>`)
+  en section *additionals*.
+- **Recherche** (`Query`, l'équivalent mDNS d'un `WhoHas`) : question PTR
+  pour `_alljoyn._tcp.local.` ; TXT `search.<guid>.local.` portant les
+  critères (`n_<i>=<motif>`, avec wildcard comme en v0) et TXT
+  `sender-info.<guid>.local.` annonçant `ipv4=<adresse>` et
+  `upcv4=<port>`, l'endpoint unicast où le chercheur attend les réponses.
+- **Annonces périodiques** toutes les 40 s (les deux tiers du TTL, cadence
+  de `RetransmitHandler`) et à chaque changement de noms ; une annonce dont
+  les enregistrements portent un TTL de 0 retire les noms (départ du pair).
+- **Réponse à une recherche** : le routeur qui annonce un nom correspondant
+  aux critères répond avec une annonce (filtre `WildcardMatch` de la
+  référence), en unicast vers `ipv4:upcv4` du chercheur quand il l'a
+  annoncé, en multicast sinon.
+- **Réception d'une annonce** : la référence exige PTR + SRV +
+  `sender-info` (GUID = 32 premiers caractères après `sender-info.`) et l'A
+  record pour l'adresse du bus ; les noms viennent des TXT `advertise.*`
+  dont le groupe de transport contient TCP. Les annonces alimentent la même
+  table des pairs que la version 0 (TTL 120 s, imports, liens par intérêt,
+  signaux `FoundAdvertisedName`/`LostAdvertisedName`), de sorte que le reste
+  du routeur ne fait pas la différence entre les deux versions.
+- L'adresse source annoncée (A record et champ `ipv4` du sender-info) est
+  déterminée en connectant une socket UDP jetable au groupe multicast et en
+  lisant l'adresse locale résultante, comme la référence.
+
+### Écarts par rapport à la version 2 de la référence
+
+- Pas de déduplication des rafales par `(guid, endpoint, sid)` : la table
+  des pairs ignore déjà les noms redondants et l'expiration par TTL tient
+  le rôle complémentaire.
+- Pas d'IPv6 (pas d'enregistrement AAAA), pas de transport UDP, pas de
+  `ping.*` TXT ni de `wkns` ; les réponses partent en unicast vers la source
+  du `Query` quand le chercheur n'a pas annoncé `ipv4:upcv4`.
+- Le maintien de lien des pairs silencieux (probing `QUESTION_TIME`) reste
+  assuré par les questions `WhoHas` de la version 0 ; en mode v2 seul, ce
+  sont les annonces périodiques (40 s) qui rafraîchissent les pairs, avec la
+  même expiration à 120 s.
 
 ## Limites actuelles
 
@@ -430,9 +496,9 @@ inactif : le routeur reste un concentrateur purement local.
   signaux, les règles dupliquées et les sessions ne traversent qu'un seul
   lien ; deux routeurs intermédiaires ne se voient pas à travers un tiers
   (les écarts restants sont listés dans la section relais).
-- Découverte réseau limitée aux versions 0 et 1 du service de noms IP sur
-  le port 9956 (pas de version 2 mDNS, cf. la section dédiée) : seuls les
-  pairs annonçant un endpoint TCP IPv4 sont rejoints.
+- Découverte réseau limitée aux versions 0/1 (port 9956) et 2 (mDNS, port
+  5353) du service de noms IP : seuls les pairs annonçant un endpoint TCP
+  IPv4 sont rejoints (pas d'IPv6).
 - Clés `argN` des match rules ignorées ; les serials des signaux rejoués du
   cache gardent leur valeur d'origine.
 - Le cache sessionless n'est pas purgé à la déconnexion de l'émetteur.
@@ -456,7 +522,12 @@ des abonnés de la découverte via une vraie connexion TCP, exposition locale
 des noms découverts à un client en recherche globale (livraison, propriétaire
 résolu par `GetNameOwner`, rejeu à un abonnement tardif), établissement d'un
 lien de relais vers un pair découvert dès qu'un client a une match rule
-(liens par intérêt) et échange de paquets sur le multicast réel. Les lancer
+(liens par intérêt) et échange de paquets sur le multicast réel. Le module
+`mdns.rs` ajoute les tests du codage/décodage des paquets mDNS (annonce,
+retrait, recherche, rejet de ses propres paquets, critères à wildcard) et
+`discovery.rs` un scénario de bout en bout en version 2 seule : un routeur
+limité au mDNS découvre un pair, l'importe et établit le lien de relais dès
+qu'un client local a une match rule. Les lancer
 avec :
 
 ```sh
